@@ -4,6 +4,8 @@ A research pipeline for detecting and mitigating factual hallucinations in Large
 
 The core contribution is a **trainless, multi-signal verifier ensemble** that combines zero-shot signals — intrinsic token entropy, self-agreement, retrieval-grounded heuristics, and zero-shot NLI — without requiring any fine-tuning or a large judge model.
 
+See the [V2 implementation roadmap](docs/v2-roadmap.md) for proposed improvements to detection, evaluation, citations, and answer correction. The instructions below describe V1.
+
 ---
 
 ## Table of Contents
