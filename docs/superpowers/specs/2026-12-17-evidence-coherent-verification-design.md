@@ -4,9 +4,10 @@
 |---|---|
 | Specification ID | HD-V2-001 |
 | Date | 2026-12-17 |
-| Version | 1.0 |
-| Status | Approved |
-| Scope | Evidence grounding, multi-evidence fusion and claim classification |
+| Last Updated | 2026-12-18 |
+| Version | 1.1 |
+| Status | Approved (v1.1 — pending second technical review of open items in §19.2) |
+| Scope | Evidence grounding, multi-evidence fusion, claim classification and controlled evaluation |
 | Project | Hallucination Detection & Mitigation for LLMs |
 | Predecessor | Original FYP verification pipeline (V1) |
 
@@ -59,25 +60,28 @@ Reduce the number and proportion of claims incorrectly classified as Supported w
 - Preserve the existing pipeline as a reproducible baseline.
 - Maintain the trainless architecture.
 
-### 3.3 Research question
+### 3.3 Research questions
 
-> Can evidence-coherent aggregation of retrieval-grounded signals and natural language inference reduce false approvals compared with independent maximum-based signal aggregation, while preserving supported-claim recall?
+1. **System-level question (full redesign):** Can the complete V2 redesign — combining evidence-coherent aggregation, applicable-feature grounding normalization, contextual numeric verification, explicit conflict handling and failure separation — reduce false approvals compared with V1 while preserving supported-claim recall?
+2. **Mechanism-level question (H1 isolation):** Does evidence-coherent aggregation of retrieval-grounded signals and natural language inference reduce false approvals compared with independent maximum-based signal aggregation under otherwise identical V2 rules, while preserving supported-claim recall?
 
-### 3.4 Hypotheses
+### 3.4 Hypotheses and secondary analyses
 
-**H1 — Evidence coherence**
+**H1 — Evidence coherence (controlled experimental hypothesis)**
 
-Aggregating verification signals within individual evidence passages before making a claim-level decision will reduce false approvals compared with independently maximizing signal values across passages.
+Aggregating entailment and grounding within the same numerically eligible passage before making a claim-level decision will reduce false approvals (both count and proportion) without more than a 5 percentage point loss in supported-claim recall, compared with an otherwise identical V2 decision rule that takes independent maxima of entailment and grounding across numerically eligible passages (`V2 Independent Control`).
 
-**H2 — Grounding correctness**
+Because the full V1–V2 comparison alters multiple mechanisms simultaneously, a win for V2 over V1 alone does not establish H1. H1 must be tested through the controlled comparison between `V2 Independent Control` and `V2 Coherent`.
 
-Correctly handling unavailable features and numeric mismatches will improve the reliability of grounding-based verification.
+**H2 — Grounding correctness (secondary descriptive analysis)**
 
-**H3 — Conflict awareness**
+Compare full `V1 Baseline` and `V2 Coherent` on independently annotated grounding and numeric subsets (identified during blinded reference annotation, never derived from V2 reason codes). Report gains and regressions descriptively without attributing them causally to individual grounding rules.
 
-Explicitly representing conflicting evidence will reduce incorrect high-confidence support decisions when retrieved passages disagree.
+**H3 — Conflict awareness (secondary descriptive analysis)**
 
-These hypotheses must be evaluated experimentally. They are not assumed to be true.
+Compare full `V1 Baseline` and `V2 Coherent` on independently annotated conflicting-evidence subsets (identified during blinded reference annotation). Report gains, regressions and four-class conflict recall descriptively without attributing them causally to individual rules.
+
+Neither the system-level objective nor H1 is assumed to hold prior to evaluation. The full redesign outcome and the H1 outcome are evaluated and reported independently.
 
 ---
 
@@ -87,15 +91,16 @@ These hypotheses must be evaluated experimentally. They are not assumed to be tr
 
 | Component | Responsibility |
 |---|---|
+| Evidence and claim preparation | Enforce NLI length budgets before freezing and preserve dual claim-text identity |
 | Evidence-level verification | Preserve individual claim–evidence verification results |
 | Grounding normalization | Handle applicable and unavailable grounding features |
-| Numeric verification | Compare numeric values without substring matching |
+| Numeric verification | Verify contextual numeric facts, directional bounds and distinct-fact coverage |
 | Evidence fusion | Combine passage-level decisions without mixing unrelated features |
-| Conflict detection | Detect simultaneous credible support and contradiction |
+| Conflict detection | Detect simultaneous credible support and contradiction across distinct passages |
 | Claim classification | Produce four explicit evidence-based verdicts |
 | Explainability | Record decisive evidence and decision reasons |
-| Comparison framework | Compare V1 and V2 using identical inputs |
-| Regression testing | Validate known failure scenarios |
+| Comparison framework | Compare V1 Baseline, V2 Independent Control and V2 Coherent using identical inputs |
+| Regression testing | Validate detector logic, evidence preparation, annotation rules and acceptance accounting |
 
 ### 4.2 Out of scope
 
@@ -111,7 +116,7 @@ The following components remain unchanged during this phase:
 - Self-agreement algorithm redesign.
 - Fine-tuning or supervised model training.
 - Independent external fact-checking.
-- Multi-hop evidence composition.
+- Cross-passage multi-hop evidence composition.
 - Mitigation strategy redesign.
 - Production UI integration.
 
@@ -119,9 +124,9 @@ These may be addressed through subsequent specifications.
 
 ### 4.3 System boundary
 
-V2 begins **after claim extraction and evidence selection**.
+V2 begins **after claim extraction, evidence selection and pre-freezing length compliance (§7.2)**.
 
-It receives the same extracted claims and candidate evidence passages made available to V1.
+It receives the same extracted claims (with frozen effective NLI hypotheses) and frozen candidate evidence passages made available to V1 and human reviewers.
 
 V2 ends after producing claim-level verification decisions and comparison records.
 
@@ -185,14 +190,14 @@ Both versions consume the same underlying claims, evidence and reusable detector
 
 | Stage | Processing | Output |
 |---|---|---|
-| 1 | Receive extracted claim and candidate evidence | Verification input |
+| 1 | Receive prepared claim (original + effective NLI hypothesis) and frozen candidate passages (§7.2) | Verification input |
 | 2 | Collect or reuse raw per-passage detector outputs | Evidence observations |
 | 3 | Validate grounding feature availability | Applicable grounding features |
-| 4 | Verify numeric quantities | Numeric verification result |
+| 4 | Verify contextual numeric facts, directional bounds and distinct-fact coverage | Numeric verification result |
 | 5 | Evaluate each passage independently | Passage-level decisions |
 | 6 | Identify supporting and contradicting passages | Evidence groups |
-| 7 | Resolve the claim-level verdict | V2 claim decision |
-| 8 | Compare V1 and V2 decisions | Comparison record |
+| 7 | Resolve the claim-level verdict (`V2 Coherent` and `V2 Independent Control`) | V2 claim decisions |
+| 8 | Compare `V1 Baseline`, `V2 Independent Control` and `V2 Coherent` decisions | Comparison record |
 
 ### 6.2 Component responsibilities
 
@@ -200,11 +205,11 @@ Both versions consume the same underlying claims, evidence and reusable detector
 |---|---|
 | `EvidenceObservation` | Preserve raw signals and evidence provenance |
 | `GroundingNormalizer` | Calculate applicable-feature grounding scores |
-| `NumericVerifier` | Validate numeric values and associated units |
+| `NumericVerifier` | Validate contextual numeric facts, directional bounds, units and distinct-fact coverage |
 | `PassageVerifier` | Determine the relationship between one claim and one passage |
-| `EvidenceFusion` | Resolve multiple passage-level decisions |
+| `EvidenceFusion` | Resolve multiple passage-level decisions (supporting both `V2 Coherent` and `V2 Independent Control`) |
 | `ClaimVerdict` | Represent the final evidence-based decision |
-| `VerificationComparator` | Record V1 and V2 differences |
+| `VerificationComparator` | Record and compare V1 Baseline, V2 Independent Control and V2 Coherent decisions |
 
 Each component should have a single responsibility and be independently testable without loading the complete RAG pipeline.
 
@@ -224,45 +229,77 @@ V2 must not require additional NLI inference when compatible raw per-passage NLI
 
 ## 7. Data model
 
-### 7.1 Verification input
+### 7.1 Canonical domain definitions
+
+To eliminate ambiguity between detector rules, evidence preparation and human annotation, HD-V2-001 uses the following definitions:
+
+| Term | Definition |
+|---|---|
+| **Original claim** | The exact factual statement extracted from the immutable generated answer. |
+| **Original claim span** | Character offsets locating the original claim within the immutable answer. |
+| **Effective NLI hypothesis** | The exact hypothesis string evaluated by the NLI model (which may reflect V1's leading-pronoun rewrite in batch verification). |
+| **Reference assertion** | The intended meaning of the original claim determined by blinded reviewers using answer context. Answer context resolves meaning only and never constitutes factual evidence. |
+| **Passage** | A fixed, identifiable span of supplied source material, established before annotation and verification, whose complete text can be evaluated alongside the complete effective NLI hypothesis by the configured NLI model. |
+| **Numeric fact** | A distinct numeric assertion bound to a subject, factual relationship, quantity, unit and applicable contextual qualifiers (§9.2). |
+| **Retraction** | An explicit, unambiguous withdrawal or replacement of an earlier assertion by the same source (§12.4, §16.2). |
+
+### 7.2 Pre-freezing evidence and claim preparation
+
+Because V1's single and batch NLI paths truncate evidence–claim pairs at the model's maximum sequence length (512 tokens in the baseline transformer configuration), naive passage boundaries can cause grounding and human reviewers to inspect text that NLI never saw.
+
+Before annotation and dataset freezing, the preparation stage must:
+
+1. Tokenize the actual `(passage, effective NLI hypothesis)` pair using the configured NLI tokenizer.
+2. Split oversized passages at source boundaries (such as paragraph or sentence boundaries) before annotation and dataset freezing, retaining original document identifiers and character offsets.
+3. Supply identical frozen candidate passages to reviewers, `V1 Baseline`, `V2 Independent Control` and `V2 Coherent`.
+4. Never silently truncate a claim or passage.
+5. Surface a processing failure (`Incomplete`) if the complete effective NLI hypothesis cannot fit within the configured NLI token budget.
+
+### 7.3 Verification input
 
 | Field | Description |
 |---|---|
 | Claim ID | Unique identifier for the extracted claim |
-| Claim text | Original factual statement |
+| Original claim text | Original factual statement from the immutable answer (used for grounding) |
+| Effective NLI hypothesis | Exact hypothesis string evaluated by NLI (frozen from V1 when pronoun rewriting is active) |
 | Answer ID | Identifier of the original answer |
-| Character span | Original claim position within the answer |
-| Evidence candidates | Original candidate evidence passages |
+| Character span | Original claim position within the immutable answer |
+| Evidence candidates | Frozen candidate evidence passages, each with source ID and original offsets |
 | Generation metadata | Optional uncertainty information |
 | Verification configuration | Versioned detector settings |
 
-### 7.2 Evidence observation
+Both V1 and V2 preserve V1's existing division of responsibility during comparison: grounding evaluates the **original claim text**, while NLI evaluates the **frozen effective NLI hypothesis**. Cached NLI outputs may be reused only when both the exact effective NLI hypothesis and the exact frozen passage text match. Rewrite errors (where V1's pronoun rewrite diverges from the intended reference assertion) are logged for subsequent error analysis; coreference redesign remains deferred to `HD-V2-002`.
+
+### 7.4 Evidence observation
 
 Each claim–evidence pair must retain its own observation.
 
 | Field | Description |
 |---|---|
 | Claim ID | Associated claim |
+| Original claim text | Original claim text evaluated for grounding |
+| Effective NLI hypothesis | Exact hypothesis string evaluated for NLI |
 | Evidence ID | Unique document and passage reference |
-| Evidence text | Original passage |
+| Source offsets | Character offsets or structured field path within the original source |
+| Evidence text | Original frozen passage |
 | Retrieval source | Dense, sparse, hybrid or supplied context |
 | Retrieval scores | Available original retrieval scores |
 | Entailment score | Forward NLI entailment |
 | Contradiction score | Forward NLI contradiction |
 | Neutral score | Forward NLI neutrality |
 | Reverse NLI scores | Optional diagnostic information |
-| Extracted entities | Entities identified in the claim |
+| Extracted entities | Entities identified in the original claim |
 | Matched entities | Entities found in the evidence |
-| Extracted quantities | Numeric quantities identified in the claim |
-| Numeric matches | Matching quantities |
-| Numeric mismatches | Unmatched or incompatible quantities |
+| Extracted numeric facts | Distinct required numeric assertions identified in the original claim |
+| Per-fact numeric results | Per-fact `Match`, `Mismatch` or `Unresolved` outcomes with matching rationale |
+| Overall numeric state | Passage-level numeric verification state (§9.3) |
 | Token overlap | Existing lexical-overlap measurement |
 | Feature availability | Which measurements are applicable and available |
 | Processing status | Complete or failed |
 
 No evidence observation may contain a feature value originating from a different passage.
 
-### 7.3 Claim decision
+### 7.5 Claim decision
 
 | Field | Description |
 |---|---|
@@ -328,6 +365,7 @@ Where:
 - $w_j$ is the configured feature weight.
 - $a_j$ equals 1 when a feature is applicable and successfully evaluated.
 - $a_j$ equals 0 when a feature is not applicable.
+- $N_i$ is the distinct-fact numeric coverage defined in §9.5.
 
 The initial feature weights remain unchanged to isolate the effect of normalization.
 
@@ -357,21 +395,99 @@ Grounding is a measure of factual-element coverage, not a calibrated probability
 
 ### 9.1 Objective
 
-Prevent incorrect numeric statements from receiving support because of substring matches or incorrectly interpreted numeric coverage.
+Prevent incorrect numeric statements from receiving support because of substring matches, mismatched contextual qualifiers or incorrectly interpreted numeric coverage.
 
-### 9.2 Numeric verification states
+### 9.2 Numeric fact representation
+
+V2 verifies **numeric facts**, not isolated numbers. A numeric fact is a distinct assertion represented conceptually as:
+
+$$
+F = (\text{subject},\ \text{relationship},\ \text{quantity},\ \text{unit},\ \text{qualifiers})
+$$
+
+Qualifiers bind temporal scope (such as a year), subgroups or other contextual constraints to the asserted quantity.
+
+For example, in *"Vale employed 20 people in 2020"*:
+
+| Attribute | Value |
+|---|---|
+| Subject | Vale |
+| Relationship | Employee headcount |
+| Quantity | 20 |
+| Unit | People |
+| Temporal qualifier | 2020 |
+
+Against the evidence *"Vale employed 20 people in 2019 and 35 people in 2020"*, every number from the claim appears in the passage, but the pairing is wrong. The 2020 headcount is a **`MISMATCH`**, not a `MATCH` or `PARTIAL_MATCH`.
+
+A year (or similar numeric token) counts as a **qualifier** when it constrains another quantity (as in *"20 people in 2020"*), and as the **primary quantity** when it is itself the asserted value (as in *"Vale was founded in 1990"*).
+
+When the factual association (subject, relationship or qualifier binding) cannot be reliably established, the per-fact outcome is **`UNRESOLVED`** rather than `MATCH` or `MISMATCH`.
+
+### 9.3 Numeric verification states and precedence
 
 | State | Meaning |
 |---|---|
-| `NOT_APPLICABLE` | The claim contains no numeric quantities |
-| `MATCH` | All required quantities are matched |
-| `PARTIAL_MATCH` | Some required quantities are matched |
-| `MISMATCH` | An incompatible quantity is identified for the same fact |
-| `UNRESOLVED` | Required quantities cannot be reliably verified |
+| `NOT_APPLICABLE` | The claim contains no required numeric facts |
+| `MATCH` | All distinct required numeric facts are matched |
+| `PARTIAL_MATCH` | At least one required numeric fact matches, none mismatch, and at least one is missing or unresolved |
+| `MISMATCH` | At least one required numeric fact has a clearly incompatible quantity for the same factual relationship |
+| `UNRESOLVED` | No required numeric fact matches and no incompatible value is confirmed (for example, unclear association, missing value or inconclusive range overlap) |
+
+When a claim contains multiple required numeric facts, **`MISMATCH` takes precedence over `PARTIAL_MATCH` and `UNRESOLVED`** so that the overall state never conceals a known incompatibility. Individual per-fact results remain recorded for explanation and debugging.
 
 Numeric processing errors are represented separately as processing failures.
 
-### 9.3 Matching requirements
+### 9.4 Directional numeric entailment for bounds and ranges
+
+When a claim and passage describe the same factual relationship in compatible units, numeric comparison is directional rather than purely exact equality.
+
+Let $Q_c$ and $Q_e$ denote the sets of values permitted by the claim and the evidence respectively (supporting exact values, explicit inequalities such as *"at least"*, *"at most"*, *"more than"*, *"fewer than"*, and explicit numeric ranges):
+
+$$
+\text{NumericResult} =
+\begin{cases}
+\text{Match} & Q_e \subseteq Q_c \\
+\text{Mismatch} & Q_e \cap Q_c = \varnothing \\
+\text{Unresolved} & \text{otherwise}
+\end{cases}
+$$
+
+| Claim | Evidence | Expected fact result |
+|---|---|---|
+| At least 20 employees | 25 employees | Match |
+| Exactly 25 employees | At least 20 employees | Unresolved |
+| Fewer than 20 employees | 25 employees | Mismatch |
+| Between 10 and 30 employees, inclusive | 15–20 employees | Match |
+| 10–20 employees | 15–25 employees | Unresolved |
+| Approximately 20 employees | 21 employees | Unresolved |
+
+Vague modifiers (such as *"about"*, *"approximately"* or *"around"*) remain `UNRESOLVED` rather than invoking an arbitrary numerical tolerance.
+
+### 9.5 Distinct-fact numeric coverage
+
+Numeric coverage $N_i$ counts distinct required numeric assertions once each:
+
+$$
+N_i =
+\frac{\text{Number of matched distinct required numeric facts}}
+{\text{Number of distinct required numeric facts}}
+$$
+
+Contextual qualifiers constrain whether a fact matches; they do not increment the numerator or denominator.
+
+**Example:**
+
+- **Claim:** *"Vale employed 20 people in 2020 and 30 in 2021."*
+- **Evidence:** *"Vale employed 20 people in 2020 and 35 in 2021."*
+
+| Distinct numeric fact | Fact result |
+|---|---|
+| 2020 headcount: 20 people | Match |
+| 2021 headcount: 30 people | Mismatch (evidence states 35) |
+
+Result: 2 required numeric facts, 1 matched, $N_i = 0.50$, overall numeric state **`MISMATCH`**, ineligible for support.
+
+### 9.6 Matching requirements
 
 The numeric verifier must:
 
@@ -380,20 +496,21 @@ The numeric verifier must:
 - Preserve positive and negative signs.
 - Distinguish percentages from absolute quantities.
 - Distinguish incompatible units.
-- Retain the association between a quantity and its surrounding factual context.
-- Preserve the distinction between no quantity and an unmatched quantity.
+- Bind each quantity to its subject, factual relationship and relevant qualifiers (such as year or subgroup).
+- Evaluate explicit inequalities and numeric ranges directionally when units are compatible.
+- Preserve the distinction between no required numeric facts (`NOT_APPLICABLE`) and unmatched/unresolved facts (`UNRESOLVED`).
 
-The first release is not required to implement general mathematical reasoning, currency conversion or arbitrary unit conversion.
+The first release is not required to implement general mathematical reasoning, arbitrary approximation tolerances, currency conversion or unrestricted unit conversion. Unrecognized or ambiguous conversions must remain `UNRESOLVED`.
 
-Unrecognized or ambiguous conversions must remain unresolved.
+> **Implementation note:** The trainless mechanism for reliably binding quantities to subjects, relationships and qualifiers is tracked as a high-priority open technical review item in §19.2 prior to implementation planning.
 
-### 9.4 Decision impact
+### 9.7 Decision impact
 
-A numeric mismatch cannot independently establish contradiction unless the incompatible values refer to the same factual relationship.
+A numeric mismatch cannot independently establish contradiction unless the incompatible values refer to the same factual relationship; in the initial V2 rules, NLI still determines whether the passage qualifies as a contradiction (§10.4).
 
-However, partial matches, mismatches and unresolved required quantities must prevent the passage from qualifying as complete support.
+However, `PARTIAL_MATCH`, `MISMATCH` and `UNRESOLVED` states must prevent the passage from qualifying as supporting evidence.
 
-### 9.5 Required regression scenarios
+### 9.8 Required numeric regression scenarios
 
 | Claim | Evidence | Expected numeric result |
 |---|---|---|
@@ -403,9 +520,16 @@ However, partial matches, mismatches and unresolved required quantities must pre
 | 10% growth | 10 employees | Unresolved or incompatible, never Match |
 | 5 kilometres | 5 miles | Mismatch when describing the same distance |
 | Founded in 1990 | Expanded in 1990 | Unresolved |
+| Vale employed 20 people in 2020 | Vale employed 20 people in 2019 and 35 in 2020 | Mismatch |
+| Vale employed 20 engineers | Vale employed 20 sales staff and 35 engineers | Mismatch |
+| At least 20 employees | 25 employees | Match |
+| 25 employees | At least 20 employees | Unresolved |
+| 10–20 employees | 25–30 employees | Mismatch |
+| 10–20 employees | 15–25 employees | Unresolved |
+| 20 people in 2020 and 30 in 2021 | 20 people in 2020 and 35 in 2021 | Mismatch; coverage 0.50 |
 | No numeric facts | Any valid passage | Not applicable |
 
-The numeric verifier must expose the extracted quantities and matching rationale for debugging.
+The numeric verifier must expose extracted numeric facts, per-fact outcomes and matching rationale for debugging.
 
 ---
 
@@ -418,7 +542,7 @@ Every evidence passage must be evaluated independently before claim-level fusion
 For claim $c$ and passage $e_i$, the detector produces:
 
 $$
-O_i = (E_i, C_i, N_i, G_i, Q_i)
+O_i = (E_i, C_i, \text{Neu}_i, G_i, Q_i)
 $$
 
 Where:
@@ -427,7 +551,7 @@ Where:
 |---|---|
 | $E_i$ | NLI entailment score |
 | $C_i$ | NLI contradiction score |
-| $N_i$ | NLI neutral score |
+| $\text{Neu}_i$ | NLI neutral score |
 | $G_i$ | Applicable-feature grounding score |
 | $Q_i$ | Numeric verification result |
 
@@ -579,19 +703,16 @@ These are ranking scores, not probabilities.
 
 All qualifying evidence remains available in the decision output. Equal ranking scores are resolved deterministically using evidence identifiers.
 
-### 11.5 Multi-hop limitation
+### 11.5 Single-passage scope and cross-passage limitation
 
-The following case is deliberately unresolved in the first release:
+A passage is a fixed source span established before verification (§7.1). Reasoning across multiple sentences **within a single frozen passage** is permitted; combining **separate candidate passages** to manufacture support is prohibited in the first release.
 
-> Passage A: Mira founded Vale.  
-> Passage B: Vale is based in Oslo.  
-> Claim: Mira founded an Oslo-based company.
+| Evidence arrangement | Claim | Expected verdict |
+|---|---|---|
+| One frozen passage: *"Mira founded Vale. Vale is based in Oslo."* | Mira founded an Oslo-based company. | Eligible for **Supported** (if the passage satisfies §10.3) |
+| Passage A: *"Mira founded Vale."* · Passage B: *"Vale is based in Oslo."* | Mira founded an Oslo-based company. | **Insufficient Evidence** |
 
-Neither passage independently establishes the entire claim.
-
-V2 returns Insufficient Evidence.
-
-This is an accepted limitation of the conservative single-passage policy. Multi-hop evidence verification requires a separate specification.
+In the two-passage arrangement, neither candidate independently establishes the entire claim, so V2 returns **Insufficient Evidence**. This restriction concerns **cross-passage composition**, not every inference involving multiple facts inside one passage. Cross-passage multi-hop evidence composition requires a separate specification.
 
 ---
 
@@ -615,9 +736,12 @@ This verdict does not imply that the claim is factually false.
 
 ### 12.4 Conflicting Evidence
 
-At least one qualifying passage supports the claim and another qualifying passage contradicts it.
+In the V2 detector, a claim receives **Conflicting Evidence** when at least one qualifying passage supports the claim and another distinct qualifying passage contradicts it. The detector must present both sides of the conflict.
 
-The detector must present both sides of the conflict.
+**Distinction between detector scope and reference semantics:**
+
+- **Within-passage conflict:** A single frozen passage may contain two independent opposing assertions where neither supersedes the other (for example, *"Vale was founded in 1990. Vale was founded in 1985."*). Because one passage yields a single NLI distribution and cannot cast two dominant votes, the initial V2 detector retains its two-passage conflict rule. However, human reference judgments may still label such cases **Conflicting Evidence** (citing distinct spans within the passage) so this detector limitation is measured honestly rather than hidden (§16.2, §19.1).
+- **Retraction versus disagreement:** An explicit, unambiguous withdrawal or replacement of an earlier assertion by the same source (for example, *"Vale was founded in 1990. Correction: Vale was founded in 1985."*) is a **retraction**, not a conflict. In reference annotation, reviewers disregard the explicitly withdrawn statement even across passage splits (§16.2). Recency alone or disagreement from an independent source does not constitute a retraction. Resolving editorial retractions across passages is an annotation rule for accurate ground truth, not an expansion of the initial detector's passage-local rules.
 
 ### 12.5 Verification status
 
@@ -710,6 +834,8 @@ V2 must not arbitrarily select one source as factually authoritative.
 | Missing optional intrinsic metadata | Continue without intrinsic diagnostics |
 | Self-agreement unavailable | Continue without self-agreement diagnostics |
 | Missing dense score for sparse retrieval | Continue verification |
+| Oversized evidence passage exceeds NLI token window | Split at source boundaries before annotation and freezing (§7.2); preserve original offsets |
+| Complete claim cannot fit within NLI token window | Incomplete (`PROCESSING_FAILURE`); never silently truncate the claim |
 | Invalid NLI distribution | Incomplete |
 | Required grounding detector exception | Incomplete |
 | Numeric processing exception | Incomplete |
@@ -731,18 +857,35 @@ V1 remains the default verification pipeline.
 
 Existing users must be able to execute their current workflows without enabling V2.
 
-### 15.2 Comparison mode
+### 15.2 Comparison mode and experimental configurations
 
-An opt-in comparison mode executes V1 and V2 against identical verification inputs.
+An opt-in comparison mode executes three experimental configurations against identical frozen verification inputs, prior to any mitigation:
 
-The comparison must occur before mitigation.
+| Mechanism | `V1 Baseline` | `V2 Independent Control` | `V2 Coherent` |
+|---|---|---|---|
+| Grounding normalization | Original | Revised (§8.2) | Revised (§8.2) |
+| Numeric verification | Original | Revised (§9) | Revised (§9) |
+| Evidence aggregation | Original | Independent maxima across numerically eligible passages | Same-passage qualification (§10.3, §11.3) |
+| Conflict handling | Original | Revised (§11.2, §12.4) | Revised (§11.2, §12.4) |
+| Failure handling | Original | Revised (§12.5, §14) | Revised (§12.5, §14) |
+| Experimental role | Historical baseline | Controlled H1 comparator | Proposed detector |
 
-Both versions must receive:
+**Definition of `V2 Independent Control`:**
 
-- Identical claim text and identifiers.
-- Identical evidence candidates.
-- Identical source information.
-- Identical raw NLI observations where applicable.
+`V2 Independent Control` reuses the exact same per-passage observations, grounding normalization, numeric verification, contradiction qualification (§10.4), conflict precedence (§11.2) and processing-failure rules (§12.5) as `V2 Coherent`. It differs **only** in the support-qualification rule:
+
+1. Restrict the candidate pool to successfully processed passages whose numeric verification result is `MATCH` or `NOT_APPLICABLE`.
+2. Support holds if at least one passage in that pool has entailment as its dominant NLI class exceeding the minimum entailment threshold, **and** at least one passage in that pool (not necessarily the same passage) has grounding exceeding the minimum support grounding threshold.
+3. If no passage qualifies as a contradiction and no processing failure marks the claim `Incomplete`, the claim is classified `Supported`; if a qualifying contradiction is also present, the conflict rule still yields `Conflicting Evidence`.
+
+Because both maxima are restricted to the same pool of numerically eligible passages, `V2 Independent Control` isolates cross-passage mixing of entailment and grounding without bypassing numeric verification. Furthermore, every approval made by `V2 Coherent` is also approved by `V2 Independent Control`, so the H1 comparison is strictly one-sided (coherence can remove approvals but cannot add them).
+
+All three configurations must receive:
+
+- Identical claim identifiers, original claim texts (for grounding) and frozen effective NLI hypotheses (for NLI).
+- Identical frozen candidate evidence passages with recorded source offsets.
+- Identical source provenance metadata.
+- Identical raw NLI observations where compatible (`effective NLI hypothesis` and `passage text` match exactly).
 - Identical original generation metadata.
 - Recorded detector and configuration versions.
 
@@ -762,15 +905,18 @@ Each comparison record must include:
 |---|---|
 | Claim ID | Shared claim identifier |
 | Task type | QA, Summary, Data2txt or other |
-| Original claim | Claim under verification |
-| Original evidence | Candidate evidence identifiers |
-| V1 verdict | Baseline classification |
-| V2 verdict | New classification |
-| V2 status | Complete or Incomplete |
-| Changed decision | Whether classification changed |
-| V2 reason codes | Explanation of the new decision |
+| Original claim | Original claim under verification (grounding input) |
+| Effective NLI hypothesis | Exact hypothesis evaluated by NLI |
+| Original evidence | Frozen candidate evidence identifiers and source offsets |
+| V1 verdict | `V1 Baseline` classification |
+| V2 Independent Control verdict | Controlled comparator classification |
+| V2 Independent Control status | Complete or Incomplete |
+| V2 Coherent verdict | Proposed detector classification |
+| V2 Coherent status | Complete or Incomplete |
+| Changed decision | Pairwise indicators for V1 vs. V2 Coherent and V2 Independent Control vs. V2 Coherent |
+| V2 reason codes | Explanation of the V2 Coherent decision |
 | Reference judgment | Independent ground truth, when available |
-| Processing time | Per-version verification timing |
+| Processing time | Per-configuration verification timing |
 
 The comparator must distinguish a changed decision from an improved decision. Improvement can only be established against an independent reference judgment.
 
@@ -778,28 +924,62 @@ The comparator must distinguish a changed decision from an improved decision. Im
 
 ## 16. Evaluation methodology
 
-### 16.1 Evaluation dataset
+### 16.1 Evaluation dataset and pre-freezing screening
 
-The primary evaluation will use a frozen collection of extracted claims and their associated evidence passages.
+The primary evaluation will use a frozen collection of extracted claims and their associated candidate evidence passages prepared according to §7.2 (oversized passages split at source boundaries prior to annotation; original claim text and effective NLI hypothesis frozen separately).
 
-RAGTruth may serve as the source of candidate examples.
+RAGTruth may serve as the source of candidate examples. However, existing response-level hallucination annotations must not automatically be treated as complete four-class claim-level ground truth. Independent reference judgments must be created for the selected claim–evidence pairs. Reviewers must evaluate the exact frozen candidate passages available to the detector, without seeing predictions from `V1 Baseline`, `V2 Independent Control` or `V2 Coherent`.
 
-However, existing response-level hallucination annotations must not automatically be treated as complete four-class claim-level ground truth.
+**Ambiguity screening before freezing:**
 
-Independent reference judgments must be created for the selected claim–evidence pairs.
+Reviewers judge the intended **reference assertion** of the original claim using the surrounding answer context (answer context clarifies meaning only and is never treated as factual evidence).
 
-Reviewers must evaluate the same candidate passages available to the detector, without seeing the V1 or V2 predictions.
+| Situation | Treatment |
+|---|---|
+| Clear claim, missing supporting evidence | Keep in scored set as **Insufficient Evidence** |
+| Clear claim, contradictory evidence | Keep in scored set as **Contradicted** |
+| Genuinely ambiguous claim after blinded adjudication | Exclude before dataset freezing |
+| Required detector processing failure | Detector status **Incomplete** (not a reference label) |
 
-### 16.2 Reference labels
+When reviewers cannot determine which assertion was intended even with the original answer context (for example, an unresolvable pronoun across multiple plausible antecedents), the item must undergo blinded adjudication without consulting detector predictions. Genuinely unjudgeable claims are excluded before freezing the scored set, recorded in an exclusion log and reported with exclusion counts and rates by task type.
 
-Each evaluation claim receives one of the following labels:
+### 16.2 Reference labels and annotation rules
 
-- Supported.
-- Contradicted.
-- Insufficient Evidence.
-- Conflicting Evidence.
+Each scored evaluation claim receives one of four reference labels:
 
-The annotation protocol must follow the same single-passage evidence requirement established in this specification.
+- **Supported**
+- **Contradicted**
+- **Insufficient Evidence**
+- **Conflicting Evidence**
+
+The annotation protocol must apply the following rules:
+
+1. **Single-passage support rule:** A claim is **Supported** only if at least one single frozen passage establishes the entire claim (multi-sentence reasoning within that single passage is permitted; combining separate candidate passages is not).
+2. **Within-passage conflict:** If one frozen passage contains independent opposing assertions where neither supersedes the other, reviewers label the claim **Conflicting Evidence**, record distinct spans within the passage and tag the item as *within-passage conflict*. These cases remain in the frozen evaluation set and count toward normal metrics (including conflict recall) while also being broken out in error analysis.
+3. **Explicit same-source retraction:** When supplied evidence unambiguously links an explicit correction by the same source to an earlier assertion, reviewers disregard the withdrawn assertion even across passage split boundaries (for example, labeling a claim matching the withdrawn statement **Contradicted** rather than **Conflicting Evidence**) and tag the case for error analysis. Recency alone or disagreement from an independent source does not constitute a retraction. Disregarding a retracted statement never permits combining partial facts across passages to manufacture support.
+
+| Conflict / retraction scenario | Reference verdict |
+|---|---|
+| Passage A establishes 1990; Passage B establishes 1985 | Conflicting Evidence |
+| One passage independently asserts both 1990 and 1985 | Conflicting Evidence (*within-passage conflict*) |
+| One passage states 1990, then explicitly corrects it to 1985 | Contradicted (for claim of 1990) |
+| Explicit same-source correction separated by passage boundaries | Contradicted (for claim of 1990; tagged for error analysis) |
+| Independent source disputes the original 1990 statement | Conflicting Evidence |
+
+4. **Compound-claim semantics ($A \land B$):** Because atomic decomposition is deferred to `HD-V2-002`, reviewers evaluate conjunctive claims without splitting them into new scored items:
+   - Support requires one frozen passage to establish all necessary components ($A$ and $B$).
+   - Explicitly refuting any necessary component defeats the conjunction (**Contradicted**).
+   - Supporting only one component is partial support, not a support vote, and therefore does not create a conflict with a refutation of the other component.
+
+| Evidence for claim $A \land B$ | Reference verdict |
+|---|---|
+| Establishes $A$ only | Insufficient Evidence |
+| Establishes $A$ and $B$ within one passage | Supported |
+| Establishes $A$ in Passage 1 and $B$ in Passage 2 | Insufficient Evidence |
+| Establishes $A$ and explicitly refutes $B$ | Contradicted |
+| Establishes the entire conjunction ($A \land B$) and independently refutes $B$ | Conflicting Evidence |
+
+5. **Independent subset tags for H2 and H3:** During blinded annotation, reviewers independently tag numeric/grounding-sensitive cases (for H2) and conflicting-source cases (for H3). Secondary descriptive subsets must be defined solely from these blinded annotations, never from detector-generated reason codes.
 
 ### 16.3 Dataset separation
 
@@ -815,84 +995,107 @@ Claims derived from the same original source must remain within the same partiti
 
 Test examples must not be used for threshold selection or rule development.
 
-### 16.4 Primary metrics
+### 16.4 Primary metrics and incomplete-verification accounting
 
-#### False Approval Count
+#### Observed metrics
 
-The number of claims predicted Supported when the reference judgment is not Supported.
+- **False Approval Count ($FA$):** The number of claims predicted Supported when the reference judgment is not Supported.
+  $$
+  FA = \sum_i \mathbf{1}[\hat{y}_i = S \land y_i \ne S]
+  $$
+  Lower is better.
+
+- **False Approval Proportion ($FAP$):** The proportion of Supported predictions that are incorrect (equivalent to $1 - \text{Precision}_S$).
+  $$
+  FAP = \frac{FA}{TP_S + FA}
+  $$
+  Lower is better. A run producing zero actual Supported predictions ($TP_S + FA = 0$) has undefined approval precision and cannot satisfy any acceptance gate.
+
+- **Supported-Claim Recall ($\text{Recall}_S$):** The proportion of genuinely supported claims correctly approved.
+  $$
+  \text{Recall}_S = \frac{TP_S}{TP_S + FN_S}
+  $$
+  Higher is better. Incomplete results on genuinely supported reference claims count as missed support ($FN_S$).
+
+#### Adjusted acceptance metrics (carrying unresolved baseline errors)
+
+Technical failures (`Incomplete`) must not artificially improve a candidate system's measured error count or error proportion.
+
+For any comparison of a candidate configuration against a baseline configuration (`V1 Baseline` or `V2 Independent Control`), let $U$ denote the number of baseline false approvals that become `Incomplete` in the candidate configuration. For acceptance evaluation only:
 
 $$
-FA = \sum_i \mathbf{1}[\hat{y}_i = S \land y_i \ne S]
+FA_{\text{adjusted}} = FA + U
 $$
 
-Lower is better.
-
-#### False Approval Proportion
-
-The proportion of Supported predictions that are incorrect.
-
 $$
-FAP = \frac{FA}{TP_S + FA}
+FAP_{\text{adjusted}} = \frac{FA + U}{TP_S + FA + U}
 $$
 
-This is equivalent to one minus Supported-class precision.
+Both observed and adjusted metrics must be reported side by side. The underlying candidate records remain `Incomplete` (never reclassified as `Supported`).
 
-A run producing no Supported predictions has undefined approval precision and cannot satisfy the acceptance gate.
+**Illustrative accounting example:**
 
-#### Supported-Claim Recall
+| Metric | Baseline | Candidate observed | Candidate adjusted |
+|---|---:|---:|---:|
+| Correct approvals ($TP_S$) | 90 | 90 | 90 |
+| False approvals ($FA$) | 10 | 8 | 10 |
+| Unresolved baseline errors ($U$) | — | 2 | 2 |
+| False approval proportion ($FAP$) | 10.00% | 8.16% | 10.00% |
 
-The proportion of genuinely supported claims correctly approved.
+Because the candidate did not resolve those two errors, it receives no acceptance credit for them. Note that when comparing `V2 Coherent` against `V2 Independent Control`, identical failure rules imply $U = 0$, so observed and adjusted metrics coincide.
 
-$$
-\text{Recall}_S = \frac{TP_S}{TP_S + FN_S}
-$$
-
-Higher is better.
-
-This metric prevents the new detector from achieving a low false-approval proportion simply by abstaining on most claims.
-
-### 16.5 Secondary metrics
+### 16.5 Secondary metrics and descriptive breakdowns
 
 - Per-class precision, recall and F1.
 - Macro F1 across the four V2 classes.
-- Contradiction recall.
-- Conflicting-evidence detection recall.
-- Insufficient-evidence detection recall.
-- Supported prediction rate.
-- Incomplete verification rate.
-- Average verification latency.
-- NLI inference count.
-- Peak GPU memory consumption.
+- Contradiction recall, conflicting-evidence detection recall and insufficient-evidence detection recall.
+- Supported prediction rate and Incomplete verification rate.
+- Secondary descriptive analyses on independently annotated H2 (grounding/numeric) and H3 (conflict) subsets, reporting gains and regressions without causal attribution to individual rules.
+- Error-analysis breakdowns for: within-passage conflict misses, cross-passage same-source retractions, NLI pronoun-rewrite discrepancies, and pre-freezing ambiguity exclusion rates by task type.
+- Average verification latency, NLI inference count and peak GPU memory consumption.
 
-Direct V1/V2 comparisons use the common binary distinction Supported versus Not Supported. Four-class metrics are reported for V2 separately because V1 does not represent all four classes.
+Direct V1/V2 comparisons use the common binary distinction Supported versus Not Supported. Four-class metrics are reported for V2 configurations separately because V1 does not represent all four classes.
 
 ### 16.6 Acceptance criteria
 
-V2 satisfies the primary research objective when all the following conditions hold on the frozen test set:
+HD-V2-001 defines **two independent research comparisons** on the frozen test set:
+
+1. **System-level acceptance gate (`V2 Coherent` vs. `V1 Baseline`):** Determines whether the complete V2 redesign satisfies the primary research objective.
+2. **H1 controlled comparison (`V2 Coherent` vs. `V2 Independent Control`):** Determines whether evidence coherence itself reduces false approvals independently of the other V2 changes.
+
+#### System-level acceptance gate (`V2 Coherent` vs. `V1 Baseline`)
 
 | Criterion | Requirement |
 |---|---|
-| False approval count | Lower than V1 |
-| False approval proportion | Lower than V1 |
-| Supported-claim recall | No more than 5 percentage points below V1 |
-| Required regression scenarios | All pass |
+| Adjusted false approval count ($FA_{\text{adjusted}}$) | Lower than `V1 Baseline` |
+| Adjusted false approval proportion ($FAP_{\text{adjusted}}$) | Lower than `V1 Baseline` (with $TP_S + FA > 0$) |
+| Supported-claim recall ($\text{Recall}_S$) | No more than 5 percentage points below `V1 Baseline` |
+| Required regression scenarios | All 38 scenarios (`HD-001`–`HD-038`) pass across their respective layers |
 | Unexplained processing failures | None |
-| Additional NLI inference | None when reusable observations are available |
-| Baseline compatibility | V1 outputs remain unchanged when V2 is disabled |
+| Additional NLI inference | None when compatible raw observations are available |
+| Baseline compatibility | `V1 Baseline` outputs remain unchanged when V2 is disabled |
 
-Incomplete verification results must be reported, not discarded or counted as corrected false approvals.
+#### H1 controlled comparison (`V2 Coherent` vs. `V2 Independent Control`)
 
-For acceptance, a V1 false approval that becomes Incomplete under V2 must not contribute to the claimed reduction. Incomplete results on genuinely supported claims count as missed support.
+Evidence supports **H1** when all three numerical quality criteria hold on the frozen test set against `V2 Independent Control`:
 
-The comparison report should include paired uncertainty estimates, preferably through bootstrap resampling grouped by original source.
+| Criterion | Requirement |
+|---|---|
+| Adjusted false approval count ($FA_{\text{adjusted}}$) | Lower than `V2 Independent Control` |
+| Adjusted false approval proportion ($FAP_{\text{adjusted}}$) | Lower than `V2 Independent Control` (with $TP_S + FA > 0$) |
+| Supported-claim recall ($\text{Recall}_S$) | No more than 5 percentage points below `V2 Independent Control` |
 
-A result that meets the numerical thresholds but is statistically inconclusive must be reported as such.
+The two outcomes are independent and must be reported separately (for example, `V2 Coherent` may pass the full V1–V2 gate while H1 is not demonstrated).
+
+Both comparisons must report paired uncertainty estimates (preferably via bootstrap resampling grouped by original source). Any comparison that meets the numerical thresholds but is statistically inconclusive must be explicitly flagged as inconclusive.
 
 ---
 
 ## 17. Required regression tests
 
-The following scenarios form the minimum behavioural acceptance suite.
+The following 38 scenarios form the minimum behavioural acceptance suite, organized by test layer.
+
+### 17.1 Core detector and compatibility scenarios (`HD-001`–`HD-022`)
 
 | ID | Scenario | Expected V2 behaviour |
 |---|---|---|
@@ -915,13 +1118,36 @@ The following scenarios form the minimum behavioural acceptance suite.
 | HD-017 | Required NLI inference fails | Incomplete |
 | HD-018 | Intrinsic uncertainty metadata unavailable | Evidence verdict remains available |
 | HD-019 | Self-agreement contradicts strong external support | Self-agreement cannot independently override the verdict |
-| HD-020 | Multi-hop support without an individually qualifying passage | Insufficient Evidence |
+| HD-020 | Multi-hop support across separate passages without an individually qualifying passage | Insufficient Evidence |
 | HD-021 | Comparison mode disabled | Existing V1 behaviour preserved |
 | HD-022 | V2 returns Conflicting Evidence | No automatic mitigation action |
 
-Model-independent tests must use controlled detector outputs so that decision logic can be verified separately from pretrained model quality.
+### 17.2 Extended scenarios added in v1.1 (`HD-023`–`HD-038`)
 
-Model-dependent integration tests must subsequently validate the complete detector path using representative natural-language examples.
+Not every scenario is a detector-level unit test; each must be validated at its designated layer.
+
+| ID | Test layer | Scenario | Expected behaviour |
+|---|---|---|---|
+| HD-023 | Detector logic | Multiple sentences establish a claim within one frozen passage | Eligible for Supported (companion to HD-020) |
+| HD-024 | Evidence preparation | Oversized candidate passage exceeds NLI token window | Split at source boundaries before freezing; offsets preserved |
+| HD-025 | Evidence preparation | Full effective NLI hypothesis cannot fit in NLI input window | Processing failure (`Incomplete`); no silent truncation |
+| HD-026 | Annotation protocol | Independent supporting and contradicting statements inside one passage | Reference label Conflicting Evidence (*within-passage conflict*); retained in test set |
+| HD-027 | Annotation protocol | Explicit same-source correction separated by passage boundaries | Withdrawn assertion disregarded by reviewers; Contradicted reference label |
+| HD-028 | Detector logic | Correct quantity associated with wrong year qualifier | Cannot qualify as Match (`MISMATCH` if incompatible value exists for claimed year) |
+| HD-029 | Detector logic | Correct quantity associated with wrong subgroup qualifier | Cannot qualify as Match (`MISMATCH` if incompatible value exists for claimed subgroup) |
+| HD-030 | Detector logic | Exact quantity satisfies a claimed lower bound (e.g., 25 vs. "at least 20") | Numeric Match |
+| HD-031 | Detector logic | Lower-bound evidence against an exact claim (e.g., "at least 20" vs. 25) | Numeric Unresolved |
+| HD-032 | Detector logic | Disjoint numeric ranges in the same unit | Numeric Mismatch |
+| HD-033 | Detector logic | Partially overlapping numeric ranges in the same unit | Numeric Unresolved |
+| HD-034 | Detector logic | One matched numeric fact and one mismatched numeric fact | Overall Mismatch; numeric coverage 0.50 |
+| HD-035 | Evidence preparation | Original claim differs from V1's effective NLI hypothesis | Both texts preserved; grounding uses original, NLI uses frozen hypothesis |
+| HD-036 | Annotation protocol | Genuinely ambiguous assertion after blinded adjudication | Excluded before freezing; logged and reported by task type |
+| HD-037 | Annotation protocol | Compound claim ($A \land B$) with $A$ supported and $B$ explicitly refuted | Contradicted reference label (partial support is not a conflict vote) |
+| HD-038 | Evaluation accounting | Baseline false approval becomes `Incomplete` in candidate system | No acceptance credit; carried into $FA_{\text{adjusted}}$ and $FAP_{\text{adjusted}}$ denominator |
+
+Model-independent tests must use controlled detector outputs so that decision logic, preparation rules and evaluation accounting can be verified separately from pretrained model quality.
+
+Model-dependent integration tests must subsequently validate the complete detector path in Google Colab using representative natural-language examples.
 
 ---
 
@@ -959,20 +1185,41 @@ Heuristic grounding and ranking scores must not be presented as calibrated proba
 
 ---
 
-## 19. Known limitations and trade-offs
+## 19. Known limitations, trade-offs and open technical review items
+
+### 19.1 Accepted limitations and trade-offs
 
 | Limitation | Accepted trade-off |
 |---|---|
-| Single-passage support requirement | May reject legitimate multi-hop claims |
-| Existing claim extraction | Compound claims may remain difficult to verify |
+| Single-passage support requirement | May reject legitimate cross-passage multi-hop claims (multi-sentence reasoning within one passage remains permitted) |
+| Two-passage conflict detector rule | Cannot detect independent opposing statements contained inside a single frozen passage; misses are retained in evaluation and reported separately |
+| Passage-local retraction blindness | Detector does not resolve explicit same-source retractions split across passages; tracked in error analysis |
+| Existing claim extraction and NLI pronoun rewrites | Compound claims remain unsplit and V1 rewrite errors persist until `HD-V2-002` |
 | Existing retrieval quality | Failure to retrieve evidence can still cause insufficient-evidence verdicts |
 | Frozen NLI model | Model-level reasoning errors remain possible |
-| Conservative numeric verification | Equivalent but unrecognized quantities may prevent support |
+| Conservative numeric verification | Equivalent but unrecognized quantities, unit conversions or vague approximations remain unresolved and prevent support |
 | No source credibility ranking | Conflicting sources remain unresolved |
 | No automatic mitigation integration | V2 initially improves detection analysis rather than final answers |
 | Diagnostic-only intrinsic and self-agreement signals | Their contribution to classification is deferred |
 
 These limitations are intentional boundaries of the first specification.
+
+### 19.2 Open technical review items (unresolved prior to planning)
+
+The following technical matters were identified during the v1.1 review as **not yet resolved** and must not be treated as approved design decisions. They require a second technical review before generating an implementation plan (`/writing-plans`):
+
+| Priority | Area | Outstanding issue to resolve |
+|---|---|---|
+| High | Entity grounding | Alias matching, entity identity, partial names and incorrect entities |
+| High | Numeric implementation | How a trainless verifier reliably associates quantities with subjects, factual relationships and qualifiers |
+| High | Processing failures | Propagating genuine detector failures cleanly through V1 fallback mechanisms |
+| High | Contradiction eligibility | Distinguishing strong but unrelated NLI contradictions from valid counterevidence |
+| High | Statistical evaluation | Target dataset size, confidence interval methodology and formal interpretation of inconclusive results |
+| Medium | Threshold semantics | Strict (`>`) versus inclusive (`>=`) boundary comparisons and tied NLI classes |
+| Medium | Evidence provenance | Duplicate passages, generated-text contamination and source identity checks |
+| Medium | Grounding availability | Empty feature sets and unavailable versus inapplicable features |
+| Medium | Annotation protocol | Reviewer agreement targets, adjudication workflow and expected class distribution |
+| Medium | Comparison reproducibility | Exact V1 configuration pinning and observation compatibility rules |
 
 ---
 
@@ -998,20 +1245,31 @@ These future specifications describe potential work, not approved implementation
 
 This specification is considered implemented when:
 
-- [ ] Evidence observations preserve individual passage provenance.
+- [ ] Open technical review items in §19.2 are resolved and incorporated before implementation planning.
+- [ ] Pre-freezing preparation splits oversized passages at source boundaries without silently truncating claims, preserving offsets and dual claim-text identities (original claim and effective NLI hypothesis).
+- [ ] Evidence observations preserve individual passage provenance, feature availability and processing status.
 - [ ] Applicable-feature normalization is implemented.
-- [ ] Numeric matching no longer relies on arbitrary substring matching.
+- [ ] Numeric verification binds quantities to subjects, relationships, units and qualifiers, supports directional bounds/ranges, counts distinct numeric facts for $N_i$ and applies `MISMATCH` precedence over `PARTIAL_MATCH`.
 - [ ] Numeric presence is tracked independently from numeric coverage.
-- [ ] Independent cross-passage feature maximization is removed from V2.
+- [ ] Independent cross-passage feature maximization is removed from `V2 Coherent` and isolated cleanly in `V2 Independent Control`.
 - [ ] All four factual verdicts are supported.
 - [ ] Technical failures are distinguished from factual verdicts.
 - [ ] Conflicting evidence is explicitly represented.
 - [ ] Each decision contains traceable evidence and reasons.
 - [ ] V1 remains available and unchanged by default.
-- [ ] An opt-in comparison mode is available.
-- [ ] All required regression tests pass.
-- [ ] A frozen evaluation dataset and annotation protocol are established.
-- [ ] Comparative evaluation results are recorded.
-- [ ] Research hypotheses are evaluated against the acceptance criteria.
+- [ ] An opt-in comparison mode evaluates `V1 Baseline`, `V2 Independent Control` and `V2 Coherent` on identical frozen inputs.
+- [ ] All 38 required regression scenarios (`HD-001`–`HD-038`) pass across their respective test layers.
+- [ ] A frozen evaluation dataset and blinded annotation protocol (including ambiguity screening with logged exclusions, within-passage conflicts, retractions, compound claims and independent H2/H3 subset tags) are established.
+- [ ] Comparative evaluation results record both observed and adjusted (Incomplete-carried) metrics alongside paired source-grouped uncertainty estimates.
+- [ ] Both the full V1–V2 Coherent acceptance gate and the H1 controlled comparison are evaluated and reported independently, with H2 and H3 reported as secondary descriptive analyses.
 
-Implementation completeness and research success are separate outcomes. If V2 is correctly implemented but fails to outperform V1, that result must be documented rather than concealed through additional test-set tuning.
+Implementation completeness and research success are separate outcomes. If V2 is correctly implemented but fails to outperform V1 — or passes against V1 without demonstrating H1 — that result must be documented rather than concealed through additional test-set tuning.
+
+---
+
+## 22. Revision history
+
+| Version | Date | Summary of changes |
+|---|---|---|
+| 1.0 | 2026-12-17 | Initial approved specification for evidence-coherent hallucination detection V2 (`HD-V2-001`). |
+| 1.1 | 2026-12-18 | Incorporated 15 review decisions: isolated H1 via `V2 Independent Control` alongside the full V1–V2 gate; reclassified H2 and H3 as descriptive analyses on independently annotated subsets; defined adjusted acceptance accounting for unresolved baseline errors becoming `Incomplete`; formalized canonical `Passage`, pre-freezing NLI length splitting and dual claim-text identity; separated within-passage conflict and explicit same-source retractions from detector rules; refined numeric verification to contextual numeric facts, directional bounds/ranges, distinct-fact coverage and mismatch precedence; added blinded ambiguity screening and compound-claim ($A \land B$) annotation rules; added regression scenarios `HD-023`–`HD-038` by test layer; documented 10 open technical review items in §19.2 prior to planning. |
