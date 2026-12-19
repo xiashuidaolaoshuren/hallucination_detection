@@ -1,6 +1,6 @@
 # V2 implementation roadmap
 
-**Status:** Two project decisions confirmed; implementation milestones proposed · **Baseline:** V1 at `f1ef9eb` · **Approved design:** [HD-V2-001 — Evidence-coherent verification](specs/2026-12-17-evidence-coherent-verification-design.md)
+**Status:** Two project decisions confirmed; implementation milestones proposed · **Baseline:** V1 at `f1ef9eb` · **Approved design:** [HD-V2-001 — Evidence-coherent verification](superpowers/specs/2026-12-17-evidence-coherent-verification-design.md)
 
 **Goal:** Build a standalone, trainless verifier that checks an existing answer against a knowledge base supplied at detection time. Show which passages support or contradict each claim. When corrections are available, measure both the errors prevented and the correct information retained.
 
@@ -104,15 +104,15 @@ Starting points: [user-context handling](../src/ui/controlled_ui.py), [text and 
 
 ## M2 — Deliver the approved detector comparison · HD-V2-001
 
-The [approved specification](specs/2026-12-17-evidence-coherent-verification-design.md) is authoritative for this milestone. Use V1's decision logic as the comparator, not its Wikipedia retrieval workflow. Feed both versions the same claims, supplied passages and compatible raw observations before mitigation.
+The [approved specification](superpowers/specs/2026-12-17-evidence-coherent-verification-design.md) is authoritative for this milestone. Use V1's decision logic as the comparator, not its Wikipedia retrieval workflow. Feed both versions the same claims, supplied passages and compatible raw observations before mitigation.
 
 - [ ] Preserve passage identity, raw NLI results, feature availability and failures before V1 aggregation. Keep V1 output unchanged and reuse compatible inference.
 - [ ] Normalize only applicable grounding features. Match complete quantities in context, including signs and units. Missing required numbers block support; absence alone does not establish contradiction.
 - [ ] Decide each passage independently. Require one passage to support the whole claim. Preserve qualifying support and contradiction separately. Return Supported, Contradicted, Insufficient Evidence or Conflicting Evidence; Incomplete is a processing status, not a fifth verdict.
 - [ ] Record both versions' decisions, decisive passages, reasons and timing in opt-in comparison mode. V2 cannot edit answers, reorder evidence or modify citations here.
-- [ ] Run the [22 regression scenarios](specs/2026-12-17-evidence-coherent-verification-design.md#17-required-regression-tests) with controlled scores on CPU. Run model-backed checks and the frozen comparison in Colab. Report disagreements by task, reason and error type.
+- [ ] Run the [22 regression scenarios](superpowers/specs/2026-12-17-evidence-coherent-verification-design.md#17-required-regression-tests) with controlled scores on CPU. Run model-backed checks and the frozen comparison in Colab. Report disagreements by task, reason and error type.
 
-**Research gate:** Lower **both** false approval count and false approval proportion versus V1, with supported-claim recall no more than **5 percentage points** lower. A run with no approvals cannot pass. Incomplete cases cannot count as corrections. Apply all [acceptance criteria](specs/2026-12-17-evidence-coherent-verification-design.md#166-acceptance-criteria) and report uncertainty grouped by source. If the result is negative or inconclusive, retain V1 as default, preserve the report and investigate on development data only.
+**Research gate:** Lower **both** false approval count and false approval proportion versus V1, with supported-claim recall no more than **5 percentage points** lower. A run with no approvals cannot pass. Incomplete cases cannot count as corrections. Apply all [acceptance criteria](superpowers/specs/2026-12-17-evidence-coherent-verification-design.md#166-acceptance-criteria) and report uncertainty grouped by source. If the result is negative or inconclusive, retain V1 as default, preserve the report and investigate on development data only.
 
 **Engineering gate:** V1 compatibility, deterministic replay, all regression cases and no redundant NLI calls when raw scores are reusable. Passing engineering checks is not evidence of better detection.
 

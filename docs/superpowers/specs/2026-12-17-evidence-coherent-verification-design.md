@@ -210,7 +210,7 @@ Each component should have a single responsibility and be independently testable
 
 ### 6.3 Architectural constraints
 
-The existing [VerifierHub](../../src/verification/verifier_hub.py) and [RuleBasedAggregator](../../src/verification/rule_based_aggregator.py) remain the V1 implementation.
+The existing [VerifierHub](../../../src/verification/verifier_hub.py) and [RuleBasedAggregator](../../../src/verification/rule_based_aggregator.py) remain the V1 implementation.
 
 V2 must not depend on the aggregated V1 signal as its primary input.
 

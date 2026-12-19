@@ -5,7 +5,7 @@
 This repository is a Final Year Project on trainless hallucination detection and mitigation for Large Language Model (LLM) outputs, originally focused on Retrieval-Augmented Generation (RAG).
 
 - **V1 (implemented, default):** Original FYP pipeline. Combines hybrid retrieval (FAISS + BM25) over a Wikipedia index, answer generation, spaCy claim extraction, four verifier signals (intrinsic uncertainty, retrieval grounding, zero-shot NLI, self-agreement), a rule-based aggregator, optional mitigation, citation formatting, Gradio UI, and RAGTruth/CiteBench evaluation.
-- **V2 (proposed, not yet implemented):** Standalone hallucination verifier taking an existing answer plus a **supplied knowledge base** as input. No Wikipedia dependency, no required generator. See [docs/v2-roadmap.md](docs/v2-roadmap.md) and the approved [HD-V2-001 spec](docs/specs/2026-12-17-evidence-coherent-verification-design.md).
+- **V2 (proposed, not yet implemented):** Standalone hallucination verifier taking an existing answer plus a **supplied knowledge base** as input. No Wikipedia dependency, no required generator. See [docs/v2-roadmap.md](docs/v2-roadmap.md) and the approved [HD-V2-001 spec](docs/superpowers/specs/2026-12-17-evidence-coherent-verification-design.md).
 
 Do not assume V2 code exists yet. Preserve V1 behavior and reproducibility unless a task explicitly targets V2.
 
