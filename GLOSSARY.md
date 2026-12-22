@@ -30,6 +30,10 @@ _Avoid_: Corpus, Wikipedia index, context store
 A fixed, identifiable span of supplied source material established before annotation and verification whose full text fits alongside the full effective NLI hypothesis inside the NLI token window.
 _Avoid_: Chunk, snippet, document
 
+**Essential identity**:
+The referent of a participant in a factual role asserted by the original claim, including an asserted affiliation or other secondary role.
+_Avoid_: Name match, keyword match
+
 **Numeric fact**:
 A distinct numeric assertion bound to a subject, factual relationship, quantity, unit and applicable contextual qualifiers.
 _Avoid_: Number, quantity mention
@@ -71,15 +75,23 @@ A claim predicted as Supported when the independent reference label is not Suppo
 _Avoid_: False positive (when ambiguity exists between contradiction and insufficiency)
 
 **V1 Baseline**:
-The preserved original verification pipeline and aggregation rules used as the historical comparator.
+The original verification rules used as the offline comparator for existing answers, distinct from the full historical generation pipeline.
 _Avoid_: Legacy, old model
 
+**Support pool**:
+The passages eligible to contribute to support in either V2 configuration. Eligibility alone does not mean a passage supports the claim.
+_Avoid_: Supporting passages, all candidates
+
+**Signal contributor**:
+A passage supplying entailment or grounding to the independent control without necessarily establishing the claim on its own.
+_Avoid_: Supporting passage (unless it independently supports the claim)
+
 **V2 Independent Control**:
-The controlled comparator identical to V2 Coherent except that entailment and grounding maxima may come from different numerically eligible passages.
+The controlled comparator identical to V2 Coherent except that entailment and grounding may come from different passages in the same support pool.
 _Avoid_: Ablation, ungrounded V2
 
 **V2 Coherent**:
-The proposed verifier requiring entailment, grounding and numeric eligibility to hold within the same single passage to qualify support.
+The proposed verifier requiring one passage to establish support with aligned essential identities, numeric eligibility, entailment and grounding.
 _Avoid_: V2, new verifier (when distinguishing from V2 Independent Control)
 
 **Reference judgment**:
