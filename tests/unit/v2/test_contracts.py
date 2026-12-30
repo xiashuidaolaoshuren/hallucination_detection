@@ -1,0 +1,1046 @@
+"""Contract tests for the shared, torch-free HD-V2-001 types (T1)."""
+
+from __future__ import annotations
+
+import dataclasses
+from decimal import Decimal
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+import yaml
+
+from src.v2 import (
+    ComparisonRecord,
+    ConfigError,
+    ControlContributors,
+    DiagnosticSignal,
+    EvidenceReference,
+    FactResult,
+    FeatureState,
+    FeatureValue,
+    Grounding,
+    Identity,
+    IdentityBinding,
+    Incompatibility,
+    Measurement,
+    MeasurementAttempt,
+    MeasurementStatus,
+    Mode,
+    NliScores,
+    Numeric,
+    NumericFact,
+    NumericFactResult,
+    NumericInterval,
+    NumericQualifier,
+    NumericState,
+    Passage,
+    PassageObservation,
+    PassageReason,
+    PreparedClaim,
+    ProcessingTime,
+    ReasonCode,
+    RetrievalScore,
+    ScoredPassage,
+    SourceLineage,
+    Status,
+    V1Result,
+    V1Status,
+    V2Config,
+    V2Decision,
+    Verdict,
+    dumps,
+    load_v2_config,
+    loads,
+)
+
+
+ROOT = Path(__file__).resolve().parents[3]
+
+
+def make_claim() -> PreparedClaim:
+    original = "Vale employed 20 people in 2020."
+    return PreparedClaim(
+        claim_id="c1",
+        answer_id="a1",
+        source_group_id="group-7",
+        task_type="QA",
+        original_text=original,
+        effective_hypothesis="Vale employed 20 people in 2020.",
+        char_span=(4, 4 + len(original)),
+        source_mode="recorded",
+    )
+
+
+def make_passage() -> Passage:
+    text = "Vale employed 20 people in 2020 and 35 in 2021."
+    return Passage(
+        passage_id="p1",
+        source_id="source-1",
+        start=100,
+        end=100 + len(text),
+        field_path="context[0]",
+        text=text,
+        retrieval_source="dense",
+        retrieval_scores=(RetrievalScore("dense", 0.91), RetrievalScore("bm25", 3.5)),
+        lineage=SourceLineage(
+            origin="supplied_qa_passage",
+            source_version="kb-v3",
+            derived_from_answer=False,
+            note="provided with question",
+        ),
+    )
+
+
+def make_grounding(score: float | None = 0.7857142857142857) -> Grounding:
+    return Grounding(
+        score=score,
+        entity=FeatureValue(FeatureState.APPLICABLE, 1.0),
+        numeric=FeatureValue(FeatureState.NOT_APPLICABLE),
+        lexical=FeatureValue(FeatureState.APPLICABLE, 0.5),
+    )
+
+
+def make_numeric() -> Numeric:
+    fact = NumericFact(
+        subject="Vale",
+        relation="employee_headcount",
+        quantity=NumericInterval(Decimal("20"), Decimal("20")),
+        unit="people",
+        qualifiers=(NumericQualifier("temporal", "2020", (28, 32)),),
+        span=(15, 33),
+        replaces=None,
+        rule_id="numeric.extract.v1",
+    )
+    result = NumericFactResult(
+        fact=fact,
+        result=FactResult.Match,
+        rationale="The same headcount is asserted for 2020.",
+        passage_span=(15, 33),
+        matched_fact=fact,
+        rule_id="numeric.compare.v1",
+        reason_codes=(),
+    )
+    return Numeric(
+        state=NumericState.MATCH,
+        coverage=1.0,
+        facts=(result,),
+        reason_codes=(),
+    )
+
+
+def make_observation() -> PassageObservation:
+    return PassageObservation(
+        claim=make_claim(),
+        passage=make_passage(),
+        nli_forward=Measurement(
+            status=MeasurementStatus.SUCCESS,
+            value=NliScores(0.82, 0.11, 0.07),
+            attempts=(MeasurementAttempt(MeasurementStatus.SUCCESS),),
+            fallback_used=False,
+            error=None,
+        ),
+        nli_reverse=Measurement(
+            status=MeasurementStatus.UNAVAILABLE,
+            value=None,
+            attempts=(),
+            fallback_used=False,
+            error="Optional reverse direction was not requested.",
+        ),
+        grounding=Measurement(
+            status=MeasurementStatus.RECOVERED,
+            value=make_grounding(),
+            attempts=(
+                MeasurementAttempt(MeasurementStatus.FAILED, error="batch failed"),
+                MeasurementAttempt(MeasurementStatus.SUCCESS),
+            ),
+            fallback_used=False,
+            error=None,
+        ),
+        identity=Measurement(
+            status=MeasurementStatus.SUCCESS,
+            value=Identity(
+                all_resolved=True,
+                bindings=(
+                    IdentityBinding(
+                        role="subject",
+                        claim_span=(0, 4),
+                        resolved=True,
+                        passage_span=(0, 4),
+                        mention="Vale",
+                        matched_text="Vale",
+                        alias_basis=None,
+                        reason="Exact name in the asserted subject role.",
+                    ),
+                ),
+            ),
+            attempts=(MeasurementAttempt(MeasurementStatus.SUCCESS),),
+            fallback_used=False,
+            error=None,
+        ),
+        numeric=Measurement(
+            status=MeasurementStatus.SUCCESS,
+            value=make_numeric(),
+            attempts=(MeasurementAttempt(MeasurementStatus.SUCCESS),),
+            fallback_used=False,
+            error=None,
+        ),
+        incompatibility=Measurement(
+            status=MeasurementStatus.SUCCESS,
+            value=Incompatibility(
+                proven=False,
+                refuted_role=None,
+                claim_spans=(),
+                passage_spans=(),
+                reason="The passage does not deny the claim.",
+            ),
+            attempts=(MeasurementAttempt(MeasurementStatus.SUCCESS),),
+            fallback_used=False,
+            error=None,
+        ),
+    )
+
+
+def make_coherent_decision(**overrides) -> V2Decision:
+    values = dict(
+        claim_id="c1",
+        status=Status.COMPLETE,
+        verdict=Verdict.SUPPORTED,
+        supporting_evidence=("p1",),
+        contradicting_evidence=(),
+        primary_supporting_evidence="p1",
+        primary_contradicting_evidence=None,
+        control_contributors=None,
+        reason_codes=(ReasonCode.DIRECT_SUPPORT,),
+        passage_reasons=(
+            PassageReason("p1", ReasonCode.DIRECT_SUPPORT, "Both tests passed."),
+        ),
+        rationale="Passage p1 independently supports the claim.",
+        diagnostic_signals=(
+            DiagnosticSignal("intrinsic_uncertainty", 0.12),
+            DiagnosticSignal("self_agreement", None, status="unavailable"),
+        ),
+        configuration_version="1.0",
+        mode=Mode.COHERENT,
+    )
+    values.update(overrides)
+    return V2Decision(**values)
+
+
+def make_control_decision(**overrides) -> V2Decision:
+    values = dict(
+        claim_id="c1",
+        status=Status.COMPLETE,
+        verdict=Verdict.SUPPORTED,
+        supporting_evidence=(),
+        contradicting_evidence=(),
+        primary_supporting_evidence=None,
+        primary_contradicting_evidence=None,
+        control_contributors=ControlContributors(
+            entailment=ScoredPassage("p2", 0.91),
+            grounding=ScoredPassage("p3", 0.72),
+            contradicting_evidence=(),
+            same_passage_support=False,
+            split_only=True,
+        ),
+        reason_codes=(ReasonCode.SPLIT_CONTRIBUTORS,),
+        passage_reasons=(
+            PassageReason("p2", ReasonCode.SPLIT_CONTRIBUTORS, "Entailment contributor."),
+            PassageReason("p3", ReasonCode.SPLIT_CONTRIBUTORS, "Grounding contributor."),
+        ),
+        rationale="No single passage supplies both qualifying tests.",
+        diagnostic_signals=(),
+        configuration_version="1.0",
+        mode=Mode.INDEPENDENT_CONTROL,
+    )
+    values.update(overrides)
+    return V2Decision(**values)
+
+
+def make_v1_fallback(**overrides) -> V1Result:
+    values = dict(
+        verdict="Low Confidence",
+        status=V1Status.DECIDED,
+        fallback=True,
+        cause="NLI detector raised; V1 returned its Low Confidence fallback.",
+    )
+    values.update(overrides)
+    return V1Result(**values)
+
+
+def make_v1_missing(**overrides) -> V1Result:
+    values = dict(
+        verdict=None,
+        status=V1Status.NO_DECISION,
+        fallback=False,
+        cause="V1 emitted no aggregated claim decision.",
+    )
+    values.update(overrides)
+    return V1Result(**values)
+
+
+def make_comparison() -> ComparisonRecord:
+    return ComparisonRecord(
+        claim_id="c1",
+        task_type="QA",
+        original_claim=make_claim().original_text,
+        effective_hypothesis=make_claim().effective_hypothesis,
+        original_evidence=(
+            EvidenceReference("p1", "source-1", 100, 147, "context[0]"),
+            EvidenceReference("p2", "source-1", 200, 230),
+            EvidenceReference("p3", "source-2", 10, 40),
+        ),
+        v1=make_v1_fallback(),
+        control_decision=make_control_decision(),
+        coherent_decision=make_coherent_decision(),
+        changed_v1_to_coherent=True,
+        changed_control_to_coherent=False,
+        reference_judgment=Verdict.SUPPORTED,
+        processing_time=(
+            ProcessingTime("v1_baseline", 0.125),
+            ProcessingTime("v2_independent_control", 0.25),
+            ProcessingTime("v2_coherent", 0.03125),
+        ),
+        source_group_id="group-7",
+    )
+
+
+def write_config(tmp_path: Path, mutate) -> Path:
+    data = {
+        "verification_v2": {
+            "version": "1.0",
+            "thresholds": {
+                "entailment": 0.65,
+                "contradiction": 0.60,
+                "grounding": 0.60,
+                "neutral": 0.25,
+            },
+            "weights": {"entity": 0.40, "numeric": 0.30, "lexical": 0.30},
+            "rule_versions": {
+                "schema": "v2.0",
+                "identity": "v1",
+                "numeric_extraction": "v1",
+                "numeric_comparison": "v1",
+                "incompatibility": "v1",
+            },
+        }
+    }
+    mutate(data)
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def test_enum_vocabulary_is_exact() -> None:
+    assert [item.value for item in Verdict] == [
+        "Supported",
+        "Contradicted",
+        "Insufficient Evidence",
+        "Conflicting Evidence",
+    ]
+    assert [item.value for item in Status] == ["Complete", "Incomplete"]
+    assert [item.value for item in NumericState] == [
+        "NOT_APPLICABLE",
+        "MATCH",
+        "PARTIAL_MATCH",
+        "MISMATCH",
+        "UNRESOLVED",
+    ]
+    assert [item.value for item in FactResult] == ["Match", "Mismatch", "Unresolved"]
+    assert [item.value for item in MeasurementStatus] == [
+        "success",
+        "recovered",
+        "unavailable",
+        "failed",
+    ]
+    assert [item.value for item in Mode] == ["coherent", "independent_control"]
+    assert [item.value for item in V1Status] == ["DECIDED", "NO_DECISION"]
+    assert [item.value for item in ReasonCode] == [
+        "DIRECT_SUPPORT",
+        "DIRECT_CONTRADICTION",
+        "CONFLICTING_SOURCES",
+        "IDENTITY_UNRESOLVED",
+        "NO_APPLICABLE_GROUNDING",
+        "INCOMPATIBILITY_UNPROVEN",
+        "COMPETING_VALUES",
+        "LOCAL_REPLACEMENT",
+        "SPLIT_CONTRIBUTORS",
+        "INSUFFICIENT_ENTAILMENT",
+        "INSUFFICIENT_GROUNDING",
+        "NUMERIC_MISMATCH",
+        "NUMERIC_UNRESOLVED",
+        "NEUTRAL_EVIDENCE",
+        "NO_EVIDENCE",
+        "PROCESSING_FAILURE",
+    ]
+    assert len(ReasonCode) == 16
+
+
+def test_nested_observation_round_trip_preserves_types_and_provenance() -> None:
+    observation = make_observation()
+
+    restored = loads(dumps(observation), PassageObservation)
+
+    assert restored == observation
+    assert restored.claim_id == "c1"
+    assert restored.passage_id == "p1"
+    assert restored.claim.effective_hypothesis == restored.claim.original_text
+    assert restored.claim.char_span == (4, 36)
+    assert restored.passage.start == 100
+    assert restored.passage.end == 147
+    assert restored.passage.field_path == "context[0]"
+    assert restored.passage.retrieval_scores[1] == RetrievalScore("bm25", 3.5)
+    assert restored.passage.lineage.source_version == "kb-v3"
+
+    forward = restored.nli_forward
+    assert isinstance(forward, Measurement)
+    assert isinstance(forward.value, NliScores)
+    assert forward.value == NliScores(0.82, 0.11, 0.07)
+    assert restored.nli_reverse.value is None
+    assert restored.nli_reverse.status is MeasurementStatus.UNAVAILABLE
+
+    grounding = restored.grounding
+    assert grounding.status is MeasurementStatus.RECOVERED
+    assert [attempt.status for attempt in grounding.attempts] == [
+        MeasurementStatus.FAILED,
+        MeasurementStatus.SUCCESS,
+    ]
+    assert grounding.attempts[0].error == "batch failed"
+    assert isinstance(grounding.value, Grounding)
+    assert grounding.value.lexical == FeatureValue(FeatureState.APPLICABLE, 0.5)
+
+    identity = restored.identity.value
+    assert isinstance(identity, Identity)
+    assert identity.bindings[0].passage_span == (0, 4)
+    assert identity.bindings[0].reason == "Exact name in the asserted subject role."
+
+    numeric = restored.numeric.value
+    assert isinstance(numeric, Numeric)
+    fact = numeric.facts[0].fact
+    assert isinstance(fact, NumericFact)
+    assert fact.quantity.lower == Decimal("20")
+    assert fact.qualifiers[0].span == (28, 32)
+    assert fact.rule_id == "numeric.extract.v1"
+    assert numeric.facts[0].rule_id == "numeric.compare.v1"
+    assert isinstance(restored.incompatibility.value, Incompatibility)
+
+
+def test_observation_embeds_distinct_original_and_effective_texts() -> None:
+    claim = dataclasses.replace(
+        make_claim(),
+        original_text="It employed 20 people in 2020.",
+        effective_hypothesis="Vale employed 20 people in 2020.",
+    )
+    observation = dataclasses.replace(make_observation(), claim=claim)
+
+    restored = loads(dumps(observation), PassageObservation)
+
+    assert restored.claim.original_text == "It employed 20 people in 2020."
+    assert restored.claim.effective_hypothesis == "Vale employed 20 people in 2020."
+    assert restored.claim.original_text != restored.claim.effective_hypothesis
+    assert restored == observation
+
+
+def test_observation_ids_are_derived_and_read_only() -> None:
+    observation = make_observation()
+
+    assert observation.claim_id == observation.claim.claim_id
+    assert observation.passage_id == observation.passage.passage_id
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        observation.claim_id = "other"  # type: ignore[misc]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        observation.claim = make_claim()  # type: ignore[misc]
+
+
+def test_round_trip_keeps_none_distinct_from_zero() -> None:
+    zero = Grounding(
+        score=0.0,
+        entity=FeatureValue(FeatureState.NOT_APPLICABLE),
+        numeric=FeatureValue(FeatureState.NOT_APPLICABLE),
+        lexical=FeatureValue(FeatureState.APPLICABLE, 0.0),
+    )
+    undefined = Grounding(
+        score=None,
+        entity=FeatureValue(FeatureState.NOT_APPLICABLE),
+        numeric=FeatureValue(FeatureState.NOT_APPLICABLE),
+        lexical=FeatureValue(FeatureState.NOT_APPLICABLE),
+    )
+
+    zero_payload = dumps(zero)
+    undefined_payload = dumps(undefined)
+
+    assert '"score": 0.0' in zero_payload
+    assert '"score": null' in undefined_payload
+    assert loads(zero_payload, Grounding).score == 0.0
+    assert loads(undefined_payload, Grounding).score is None
+
+
+def test_round_trip_preserves_floats_at_threshold_precision() -> None:
+    entailment = math.nextafter(0.65, 1.0)
+    contradiction = math.nextafter(0.60, 0.0)
+    scores = NliScores(entailment, contradiction, 0.25)
+
+    restored = loads(dumps(scores), NliScores)
+
+    assert restored.entailment.hex() == entailment.hex()
+    assert restored.contradiction.hex() == contradiction.hex()
+    assert restored.neutral == 0.25
+    assert restored.entailment > 0.65
+    assert restored.contradiction < 0.60
+
+
+def test_numeric_interval_round_trip_uses_exact_decimal_strings() -> None:
+    interval = NumericInterval(
+        lower=Decimal("0.650000000000000000000000000000000001"),
+        upper=Decimal("12.3400"),
+        lower_inclusive=False,
+        upper_inclusive=True,
+        vague=True,
+    )
+
+    payload = dumps(interval)
+    restored = loads(payload, NumericInterval)
+
+    assert '"lower": "0.650000000000000000000000000000000001"' in payload
+    assert '"upper": "12.3400"' in payload
+    assert restored == interval
+    assert str(restored.upper) == "12.3400"
+
+
+def test_numeric_interval_supports_unbounded_ends() -> None:
+    interval = NumericInterval(None, Decimal("20"), upper_inclusive=False)
+
+    restored = loads(dumps(interval), NumericInterval)
+
+    assert restored.lower is None
+    assert restored.lower_inclusive is False
+    assert restored.upper == Decimal("20")
+    assert restored.upper_inclusive is False
+
+
+def test_passage_normalizes_retrieval_scores_and_lineage_label() -> None:
+    text = "A source passage."
+    passage = Passage(
+        passage_id="p9",
+        source_id="s9",
+        start=0,
+        end=len(text),
+        field_path=None,
+        text=text,
+        retrieval_source="supplied",
+        retrieval_scores={"hybrid": 0.8, "dense": 0.7},
+        lineage="independent document",
+    )
+
+    assert passage.retrieval_scores == (
+        RetrievalScore("dense", 0.7),
+        RetrievalScore("hybrid", 0.8),
+    )
+    assert passage.lineage == SourceLineage(origin="independent document")
+    restored = loads(dumps(passage), Passage)
+    assert restored == passage
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        (dict(passage_id="", source_id="s", start=0, end=1, field_path=None, text="x"), "passage_id"),
+        (dict(passage_id="p", source_id="s", start=2, end=1, field_path=None, text=""), "end"),
+        (dict(passage_id="p", source_id="s", start=0, end=3, field_path=None, text="ab"), "length"),
+        (dict(passage_id="p", source_id="s", start=0, end=1, field_path=None, text="x", retrieval_source=""), "retrieval_source"),
+    ],
+)
+def test_passage_rejects_invalid_provenance(kwargs, message: str) -> None:
+    kwargs = {
+        "retrieval_source": None,
+        "retrieval_scores": (),
+        "lineage": "provided",
+        **kwargs,
+    }
+    with pytest.raises(ValueError, match=message):
+        Passage(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(claim_id="", answer_id="a", source_group_id="g", task_type="QA", original_text="x", effective_hypothesis="x", char_span=(0, 1), source_mode="recorded"),
+        dict(claim_id="c", answer_id="a", source_group_id="g", task_type="QA", original_text="x", effective_hypothesis="x", char_span=(1, 1), source_mode="recorded"),
+        dict(claim_id="c", answer_id="a", source_group_id="g", task_type="QA", original_text="x", effective_hypothesis="x", char_span=(-1, 1), source_mode="recorded"),
+        dict(claim_id="c", answer_id="a", source_group_id="g", task_type="QA", original_text="", effective_hypothesis="x", char_span=(0, 1), source_mode="recorded"),
+    ],
+)
+def test_prepared_claim_rejects_invalid_identity_or_spans(kwargs) -> None:
+    with pytest.raises(ValueError):
+        PreparedClaim(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("status", "value", "attempts", "fallback", "error"),
+    [
+        (MeasurementStatus.SUCCESS, None, (MeasurementAttempt(MeasurementStatus.SUCCESS),), False, None),
+        (MeasurementStatus.FAILED, 1.0, (MeasurementAttempt(MeasurementStatus.FAILED, error="boom"),), False, "boom"),
+        (MeasurementStatus.SUCCESS, 1.0, (MeasurementAttempt(MeasurementStatus.SUCCESS),), True, None),
+        (MeasurementStatus.RECOVERED, 1.0, (MeasurementAttempt(MeasurementStatus.SUCCESS),), False, None),
+        (MeasurementStatus.FAILED, None, (), False, "boom"),
+        (MeasurementStatus.FAILED, None, (MeasurementAttempt(MeasurementStatus.FAILED, error="boom"),), False, None),
+    ],
+)
+def test_measurement_rejects_inconsistent_status_or_fallback(status, value, attempts, fallback, error) -> None:
+    with pytest.raises(ValueError):
+        Measurement(
+            status=status,
+            value=value,
+            attempts=attempts,
+            fallback_used=fallback,
+            error=error,
+        )
+
+
+def test_failed_measurement_is_not_a_fabricated_value() -> None:
+    failed = Measurement(
+        status=MeasurementStatus.FAILED,
+        value=None,
+        attempts=(MeasurementAttempt(MeasurementStatus.FAILED, error="model error"),),
+        fallback_used=False,
+        error="model error",
+    )
+
+    restored = loads(dumps(failed), Measurement[NliScores])
+
+    assert restored == failed
+    assert restored.value is None
+
+
+@pytest.mark.parametrize(
+    ("state", "value"),
+    [
+        (FeatureState.APPLICABLE, None),
+        (FeatureState.APPLICABLE, 1.1),
+        (FeatureState.NOT_APPLICABLE, 0.0),
+        (FeatureState.UNAVAILABLE, 0.0),
+        (FeatureState.APPLICABLE, math.nan),
+    ],
+)
+def test_feature_value_rejects_invalid_state_value_pair(
+    state: FeatureState, value: float | None
+) -> None:
+    with pytest.raises(ValueError):
+        FeatureValue(state, value)
+
+
+def test_grounding_undefined_and_unavailable_rules() -> None:
+    unavailable = FeatureValue(FeatureState.UNAVAILABLE, reason="tokenizer failed")
+    entity = FeatureValue(FeatureState.APPLICABLE, 1.0)
+
+    undefined = Grounding(
+        None,
+        FeatureValue(FeatureState.NOT_APPLICABLE),
+        FeatureValue(FeatureState.NOT_APPLICABLE),
+        FeatureValue(FeatureState.NOT_APPLICABLE),
+    )
+    with_unavailable = Grounding(
+        None,
+        entity,
+        unavailable,
+        FeatureValue(FeatureState.NOT_APPLICABLE),
+    )
+
+    assert undefined.score is None
+    assert with_unavailable.numeric.state is FeatureState.UNAVAILABLE
+    with pytest.raises(ValueError):
+        Grounding(
+            0.0,
+            FeatureValue(FeatureState.NOT_APPLICABLE),
+            FeatureValue(FeatureState.NOT_APPLICABLE),
+            FeatureValue(FeatureState.NOT_APPLICABLE),
+        )
+    with pytest.raises(ValueError):
+        Grounding(
+            0.8,
+            entity,
+            unavailable,
+            FeatureValue(FeatureState.NOT_APPLICABLE),
+        )
+    with pytest.raises(ValueError):
+        Grounding(
+            None,
+            entity,
+            FeatureValue(FeatureState.NOT_APPLICABLE),
+            FeatureValue(FeatureState.NOT_APPLICABLE),
+        )
+
+
+def test_identity_requires_all_resolved_to_match_bindings() -> None:
+    unresolved = IdentityBinding(
+        role="signer",
+        claim_span=(0, 4),
+        resolved=False,
+        reason="No matching participant role.",
+    )
+    resolved = IdentityBinding(
+        role="agreement",
+        claim_span=(5, 13),
+        resolved=True,
+        passage_span=(0, 9),
+        matched_text="agreement",
+        reason="Exact mention.",
+    )
+
+    assert Identity(False, (unresolved, resolved)).all_resolved is False
+    with pytest.raises(ValueError):
+        Identity(True, (unresolved, resolved))
+    with pytest.raises(ValueError):
+        Identity(False, (resolved,))
+
+
+def test_numeric_state_consistency_and_coverage() -> None:
+    fact = make_numeric().facts[0]
+
+    assert Numeric(NumericState.NOT_APPLICABLE, None, (), ()).coverage is None
+    with pytest.raises(ValueError):
+        Numeric(NumericState.NOT_APPLICABLE, 0.0, (), ())
+    with pytest.raises(ValueError):
+        Numeric(NumericState.NOT_APPLICABLE, None, (fact,), ())
+    with pytest.raises(ValueError):
+        Numeric(NumericState.MATCH, 1.0, (dataclasses.replace(fact, result=FactResult.Unresolved),), ())
+    with pytest.raises(ValueError):
+        Numeric(NumericState.PARTIAL_MATCH, 1.0, (fact,), ())
+    with pytest.raises(ValueError):
+        Numeric(NumericState.MISMATCH, 0.5, (fact,), ())
+
+
+def test_incompatibility_proof_requires_aligned_spans() -> None:
+    with pytest.raises(ValueError):
+        Incompatibility(True, "headcount", (), ((0, 4),), "denied")
+    with pytest.raises(ValueError):
+        Incompatibility(True, None, ((0, 4),), ((0, 4),), "denied")
+    with pytest.raises(ValueError):
+        Incompatibility(False, "headcount", (), (), "not established")
+
+    unproven = Incompatibility(
+        False,
+        None,
+        ((0, 4),),
+        (),
+        "Not enough information to align the event.",
+    )
+    assert loads(dumps(unproven), Incompatibility) == unproven
+
+
+def test_coherent_and_control_decisions_round_trip() -> None:
+    coherent = make_coherent_decision()
+    control = make_control_decision()
+
+    assert loads(dumps(coherent), V2Decision) == coherent
+    assert loads(dumps(control), V2Decision) == control
+    assert control.supporting_evidence == ()
+    assert control.primary_supporting_evidence is None
+    assert control.control_contributors is not None
+    assert control.control_contributors.split_only is True
+    assert control.control_contributors.entailment.passage_id == "p2"
+    assert control.control_contributors.grounding.passage_id == "p3"
+    assert ReasonCode.DIRECT_SUPPORT not in control.reason_codes
+
+
+def test_decision_rejects_incomplete_with_verdict_or_evidence() -> None:
+    failed = dict(
+        status=Status.INCOMPLETE,
+        verdict=None,
+        supporting_evidence=(),
+        contradicting_evidence=(),
+        primary_supporting_evidence=None,
+        primary_contradicting_evidence=None,
+        reason_codes=(ReasonCode.PROCESSING_FAILURE,),
+        passage_reasons=(),
+        rationale="Required forward NLI failed for a candidate passage.",
+    )
+
+    incomplete = make_coherent_decision(**failed)
+    assert loads(dumps(incomplete), V2Decision) == incomplete
+
+    with pytest.raises(ValueError):
+        make_coherent_decision(**{**failed, "verdict": Verdict.SUPPORTED})
+    with pytest.raises(ValueError):
+        make_coherent_decision(**{**failed, "supporting_evidence": ("p1",)})
+    with pytest.raises(ValueError):
+        make_coherent_decision(**{**failed, "reason_codes": (ReasonCode.DIRECT_SUPPORT,)})
+    with pytest.raises(ValueError):
+        make_coherent_decision(status=Status.COMPLETE, verdict=None)
+
+
+def test_decision_rejects_mismatched_evidence_and_primary() -> None:
+    with pytest.raises(ValueError):
+        make_coherent_decision(supporting_evidence=(), primary_supporting_evidence=None)
+    with pytest.raises(ValueError):
+        make_coherent_decision(primary_supporting_evidence="p9")
+    with pytest.raises(ValueError):
+        make_coherent_decision(verdict=Verdict.CONFLICTING_EVIDENCE, contradicting_evidence=(), primary_contradicting_evidence=None)
+    with pytest.raises(ValueError):
+        make_coherent_decision(mode=Mode.COHERENT, control_contributors=make_control_decision().control_contributors)
+
+
+def test_control_split_support_cannot_claim_independent_support() -> None:
+    contributors = make_control_decision().control_contributors
+    assert contributors is not None
+
+    with pytest.raises(ValueError):
+        make_control_decision(
+            supporting_evidence=("p2",),
+            primary_supporting_evidence="p2",
+        )
+    with pytest.raises(ValueError):
+        make_control_decision(
+            control_contributors=dataclasses.replace(
+                contributors,
+                same_passage_support=True,
+            )
+        )
+    with pytest.raises(ValueError):
+        make_control_decision(
+            control_contributors=dataclasses.replace(
+                contributors,
+                grounding=ScoredPassage("p2", 0.8),
+            )
+        )
+    with pytest.raises(ValueError):
+        make_control_decision(control_contributors=None)
+    with pytest.raises(ValueError):
+        make_control_decision(
+            mode=Mode.INDEPENDENT_CONTROL,
+            reason_codes=(ReasonCode.DIRECT_SUPPORT,),
+        )
+
+
+def test_coherent_never_exposes_control_contributors() -> None:
+    with pytest.raises(ValueError):
+        make_coherent_decision(control_contributors=make_control_decision().control_contributors)
+    with pytest.raises(ValueError):
+        make_control_decision(control_contributors=None)
+
+
+@pytest.mark.parametrize(
+    "v1_result",
+    [
+        V1Result("Supported", V1Status.DECIDED, False, None),
+        make_v1_fallback(),
+        make_v1_missing(),
+    ],
+)
+def test_v1_results_round_trip_actual_and_missing_outcomes(v1_result: V1Result) -> None:
+    assert loads(dumps(v1_result), V1Result) == v1_result
+
+
+def test_v1_result_rejects_contradictory_status_and_fallback() -> None:
+    with pytest.raises(ValueError):
+        V1Result(None, V1Status.DECIDED, False, None)
+    with pytest.raises(ValueError):
+        V1Result("Supported", V1Status.NO_DECISION, False, None)
+    with pytest.raises(ValueError):
+        V1Result("Low Confidence", V1Status.DECIDED, True, None)
+    with pytest.raises(ValueError):
+        V1Result(None, V1Status.NO_DECISION, False, "")
+
+
+def test_comparison_record_round_trip_exposes_every_outcome() -> None:
+    record = make_comparison()
+
+    restored = loads(dumps(record), ComparisonRecord)
+
+    assert restored == record
+    assert restored.v1_verdict == "Low Confidence"
+    assert restored.v1_comparison_status is V1Status.DECIDED
+    assert restored.v1_fallback is True
+    assert "NLI detector" in restored.v1_cause
+    assert restored.control_verdict is Verdict.SUPPORTED
+    assert restored.control_status is Status.COMPLETE
+    assert restored.coherent_verdict is Verdict.SUPPORTED
+    assert restored.coherent_status is Status.COMPLETE
+    assert restored.control_contributors is not None
+    assert restored.control_contributors.split_only is True
+    assert restored.control_reason_codes == (ReasonCode.SPLIT_CONTRIBUTORS,)
+    assert restored.coherent_reason_codes == (ReasonCode.DIRECT_SUPPORT,)
+    assert restored.reference_judgment is Verdict.SUPPORTED
+    assert restored.processing_time[0].configuration == "v1_baseline"
+    assert restored.original_evidence[0].field_path == "context[0]"
+
+
+def test_comparison_record_keeps_missing_v1_distinct_from_fallback() -> None:
+    record = dataclasses.replace(make_comparison(), v1=make_v1_missing())
+
+    restored = loads(dumps(record), ComparisonRecord)
+
+    assert restored.v1_verdict is None
+    assert restored.v1_comparison_status is V1Status.NO_DECISION
+    assert restored.v1_fallback is False
+    assert restored.v1_cause == "V1 emitted no aggregated claim decision."
+
+
+def test_comparison_record_rejects_inconsistent_change_flags_and_claim_ids() -> None:
+    with pytest.raises(ValueError):
+        dataclasses.replace(make_comparison(), changed_control_to_coherent=True)
+    with pytest.raises(ValueError):
+        dataclasses.replace(
+            make_comparison(),
+            coherent_decision=make_coherent_decision(claim_id="other"),
+        )
+    with pytest.raises(ValueError):
+        dataclasses.replace(
+            make_comparison(),
+            coherent_decision=make_control_decision(mode=Mode.INDEPENDENT_CONTROL),
+        )
+    with pytest.raises(ValueError):
+        dataclasses.replace(
+            make_comparison(),
+            original_evidence=(EvidenceReference("p1", "source-1", 100, 147),),
+        )
+
+
+def test_comparison_record_rejects_invalid_timing_and_evidence_offsets() -> None:
+    with pytest.raises(ValueError):
+        ProcessingTime("v1_baseline", -0.1)
+    with pytest.raises(ValueError):
+        ProcessingTime("v1_baseline", math.nan)
+    with pytest.raises(ValueError):
+        EvidenceReference("p1", "source-1", 10, 5)
+    with pytest.raises(ValueError):
+        dataclasses.replace(
+            make_comparison(),
+            processing_time=(ProcessingTime("v1_baseline", 0.1), ProcessingTime("v1_baseline", 0.2)),
+        )
+
+
+def test_codec_rejects_invalid_enum_missing_extra_and_bad_numbers() -> None:
+    payload = dumps(make_observation())
+
+    with pytest.raises(ValueError):
+        loads(payload.replace('"recovered"', '"invented"', 1), PassageObservation)
+
+    data = json.loads(payload)
+    data["unexpected"] = 1
+    with pytest.raises(ValueError):
+        loads(json.dumps(data), PassageObservation)
+
+    data = json.loads(payload)
+    del data["passage"]
+    with pytest.raises(ValueError):
+        loads(json.dumps(data), PassageObservation)
+
+    with pytest.raises(ValueError):
+        loads(payload, Passage)
+    with pytest.raises(ValueError):
+        loads('{"entailment": NaN, "contradiction": 0.1, "neutral": 0.1}', NliScores)
+    with pytest.raises(ValueError):
+        loads('{"lower":"not-a-number","upper":null}', NumericInterval)
+
+
+def test_config_loads_root_v2_section_with_exact_initial_values() -> None:
+    config = load_v2_config(ROOT / "config.yaml")
+
+    assert isinstance(config, V2Config)
+    assert config.version == "1.0"
+    assert config.entailment_threshold == 0.65
+    assert config.contradiction_threshold == 0.60
+    assert config.grounding_threshold == 0.60
+    assert config.neutrality_ceiling == 0.25
+    assert config.entity_weight == 0.40
+    assert config.numeric_weight == 0.30
+    assert config.lexical_weight == 0.30
+    assert set(config.rule_versions) >= {
+        "schema",
+        "identity",
+        "numeric_extraction",
+        "numeric_comparison",
+        "incompatibility",
+    }
+    with pytest.raises(TypeError):
+        config.rule_versions["schema"] = "changed"  # type: ignore[index]
+
+
+def test_config_loader_defaults_to_root_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(ROOT)
+    assert load_v2_config() == load_v2_config(ROOT / "config.yaml")
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda d: d.clear(),
+        lambda d: d["verification_v2"]["thresholds"].pop("neutral"),
+        lambda d: d["verification_v2"]["weights"].pop("lexical"),
+        lambda d: d["verification_v2"]["rule_versions"].pop("identity"),
+        lambda d: d["verification_v2"].__setitem__("version", " "),
+        lambda d: d["verification_v2"].__setitem__("unexpected", True),
+        lambda d: d["verification_v2"]["rule_versions"].__setitem__("identity", ""),
+        lambda d: d["verification_v2"]["thresholds"].__setitem__("entailment", True),
+        lambda d: d["verification_v2"]["thresholds"].__setitem__("contradiction", "0.60"),
+        lambda d: d["verification_v2"]["thresholds"].__setitem__("grounding", -0.01),
+        lambda d: d["verification_v2"]["thresholds"].__setitem__("neutral", 1.01),
+        lambda d: d["verification_v2"]["thresholds"].__setitem__("entailment", math.nan),
+        lambda d: d["verification_v2"]["weights"].update(
+            {"entity": 0, "numeric": 0, "lexical": 0}
+        ),
+        lambda d: d["verification_v2"]["weights"].__setitem__("entity", math.inf),
+    ],
+)
+def test_config_loader_rejects_missing_or_invalid_values(tmp_path: Path, mutate) -> None:
+    path = write_config(tmp_path, mutate)
+
+    with pytest.raises(ConfigError):
+        load_v2_config(path)
+
+
+def test_config_loader_reports_missing_section(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({"verification": {"enabled": False}}), encoding="utf-8")
+
+    with pytest.raises(ConfigError, match="verification_v2"):
+        load_v2_config(path)
+
+
+def test_config_direct_construction_is_validated_and_frozen() -> None:
+    config = load_v2_config(ROOT / "config.yaml")
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        config.version = "other"  # type: ignore[misc]
+    with pytest.raises(ConfigError):
+        V2Config(
+            "1.0",
+            0.65,
+            0.60,
+            0.60,
+            0.25,
+            0.0,
+            0.0,
+            0.0,
+            {"schema": "v2.0"},
+        )
+
+
+def test_t1_modules_import_and_load_config_without_model_dependencies() -> None:
+    script = """
+import json
+import sys
+import src.v2
+import src.v2.types
+import src.v2.config
+import src.v2.serialization
+
+config = src.v2.load_v2_config()
+forbidden = {"torch", "transformers", "sentence_transformers"}
+assert config.version == "1.0"
+print(json.dumps(sorted(forbidden & set(sys.modules))))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip().splitlines()[-1]) == []

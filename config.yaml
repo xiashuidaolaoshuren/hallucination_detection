@@ -713,3 +713,23 @@ evaluation:
   
   # Evaluation batch size (default for all benchmarks)
   eval_batch_size: 8
+
+# Evidence-coherent verification V2 (HD-V2-001)
+# Loaded only by src.v2.config; V1 Config ignores this section.
+verification_v2:
+  version: "1.0"
+  thresholds:
+    entailment: 0.65
+    contradiction: 0.60
+    grounding: 0.60
+    neutral: 0.25
+  weights:
+    entity: 0.40
+    numeric: 0.30
+    lexical: 0.30
+  rule_versions:
+    schema: "v2.0"
+    identity: "v1"
+    numeric_extraction: "v1"
+    numeric_comparison: "v1"
+    incompatibility: "v1"

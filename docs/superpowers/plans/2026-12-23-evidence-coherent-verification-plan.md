@@ -89,7 +89,7 @@ All new paths are provisional.
   - `PreparedClaim(claim_id, answer_id, source_group_id, task_type, original_text, effective_hypothesis, char_span, source_mode)`
   - `Passage(passage_id, source_id, start, end, field_path, text, retrieval_source, retrieval_scores, lineage)`
   - `Measurement(status, value, attempts, fallback_used, error)`; `value` is `None` unless status is `success` or `recovered`.
-  - `PassageObservation(claim_id, passage_id, nli_forward, nli_reverse, grounding, identity, numeric, incompatibility)`, each a `Measurement` of `NliScores`, `Grounding(score: float | None, entity, numeric, lexical)`, `Identity(all_resolved, bindings)`, `Numeric(state, coverage, facts, reason_codes)` or `Incompatibility(proven, refuted_role, claim_spans, passage_spans, reason)`.
+  - `PassageObservation(claim: PreparedClaim, passage: Passage, nli_forward, nli_reverse, grounding, identity, numeric, incompatibility)`, each a `Measurement` of `NliScores`, `Grounding(score: float | None, entity, numeric, lexical)`, `Identity(all_resolved, bindings)`, `Numeric(state, coverage, facts, reason_codes)` or `Incompatibility(proven, refuted_role, claim_spans, passage_spans, reason)`. Read-only `claim_id` and `passage_id` properties derive from the embedded records.
   - `NumericFact(subject, relation, quantity, unit, qualifiers, span, replaces)`, with `quantity` an interval that records open or closed ends and vagueness.
   - `V2Decision` with every §7.5 field, and `ComparisonRecord` with every §15.3 field.
   - `load_v2_config(path="config.yaml") -> V2Config`, carrying a `version` string.
@@ -437,3 +437,4 @@ These tasks need people and Colab time that code cannot supply: two independent 
 |------|--------|------|
 | 2026-12-23 | Initial plan | — |
 | 2026-12-23 | Split T2, T8–T12 and T14–T16 (replacement IDs carry an `a`/`b`/`c` suffix); rewired dependencies; added validation-set annotation (T15a); moved the pilot-based sizing run from T13 to T15b. Approved by the user; no task had started. | Material |
+| 2026-12-30 | T1: embed the frozen claim and passage on each observation; retain derived IDs for §7.4 replay and T2a text checks. User selected this contract. | Material |

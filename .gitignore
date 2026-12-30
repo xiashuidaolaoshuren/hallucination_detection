@@ -85,6 +85,7 @@ wandb/
 /data/*
 datasets/
 corpus/
+!tests/fixtures/v2/*.json
 
 # Environment variables
 .env
