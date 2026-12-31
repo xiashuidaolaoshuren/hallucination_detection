@@ -31,6 +31,7 @@ from .types import (
     Status,
     V2Decision,
     Verdict,
+    resolve_verdict,
 )
 
 
@@ -59,6 +60,8 @@ _REASON_DETAIL = {
     ReasonCode.INSUFFICIENT_GROUNDING: "Entailment passes but grounding is not above its threshold.",
     ReasonCode.NUMERIC_MISMATCH: "A required numeric fact mismatches this passage.",
     ReasonCode.NUMERIC_UNRESOLVED: "A required numeric fact is not matched.",
+    ReasonCode.COMPETING_VALUES: "Incompatible values are asserted for the same numeric fact.",
+    ReasonCode.LOCAL_REPLACEMENT: "A same-passage correction replaces an earlier value.",
     ReasonCode.NEUTRAL_EVIDENCE: "Neutral is the dominant NLI class.",
     ReasonCode.NO_EVIDENCE: "No candidate evidence passages were supplied.",
     ReasonCode.PROCESSING_FAILURE: "A required measurement failed or is unavailable.",
@@ -71,12 +74,9 @@ class _PassageAssessment:
 
     observation: PassageObservation
     failures: tuple[str, ...]
-    in_pool: bool
     passes_entailment: bool
     passes_grounding: bool
     supports: bool
-    nli_contradiction_ok: bool
-    incompatibility_proven: bool
     contradicts: bool
     codes: tuple[ReasonCode, ...]
 
@@ -151,6 +151,13 @@ def _validate_and_sort(
                 f"Passage ID {pid!r} appears with conflicting passage texts or measurements"
             )
         by_id[pid] = observation
+
+    versions = {o.passage.lineage.source_version for o in by_id.values()}
+    if len(versions) > 1:
+        raise ValueError(
+            "observations mix knowledge-base source_version values: "
+            + ", ".join(sorted(versions))
+        )
 
     return [by_id[pid] for pid in sorted(by_id)]
 
@@ -258,12 +265,9 @@ def _assess_passage(
     return _PassageAssessment(
         observation=observation,
         failures=failures,
-        in_pool=in_pool,
         passes_entailment=passes_entailment,
         passes_grounding=passes_grounding,
         supports=supports,
-        nli_contradiction_ok=nli_contradiction_ok,
-        incompatibility_proven=incompatibility_proven,
         contradicts=contradicts,
         codes=_sort_codes(codes),
     )
@@ -321,8 +325,7 @@ def _outcome(
         entailment, grounding = _control_contributors(assessments)
     split_only = entailment is not None and grounding is not None and not supporting
 
-    has_support = bool(supporting) or split_only
-    has_contradiction = bool(contradicting)
+    verdict = resolve_verdict(bool(supporting) or split_only, bool(contradicting))
     support_code = ReasonCode.DIRECT_SUPPORT if supporting else ReasonCode.SPLIT_CONTRIBUTORS
 
     def support_phrase() -> str:
@@ -333,8 +336,7 @@ def _outcome(
             f"grounding: {grounding.passage_id})"
         )
 
-    if has_support and has_contradiction:
-        verdict = Verdict.CONFLICTING_EVIDENCE
+    if verdict is Verdict.CONFLICTING_EVIDENCE:
         codes = (
             support_code,
             ReasonCode.DIRECT_CONTRADICTION,
@@ -347,8 +349,7 @@ def _outcome(
             + ", ".join(sorted(a.passage_id for a in contradicting))
             + "; neither side overrides the other."
         )
-    elif has_support:
-        verdict = Verdict.SUPPORTED
+    elif verdict is Verdict.SUPPORTED:
         codes = (support_code,)
         if supporting:
             rationale = (
@@ -366,20 +367,22 @@ def _outcome(
                 f"{entailment.passage_id} and grounding from {grounding.passage_id}, "
                 "so the support is split-only and does not establish the claim."
             )
-    elif has_contradiction:
-        verdict = Verdict.CONTRADICTED
+    elif verdict is Verdict.CONTRADICTED:
         codes = (ReasonCode.DIRECT_CONTRADICTION,)
         rationale = (
             f"Passage {contradicting[0].passage_id} provides a qualifying contradiction "
             "with a proven incompatibility."
         )
     else:
-        verdict = Verdict.INSUFFICIENT_EVIDENCE
         if not assessments:
             codes = (ReasonCode.NO_EVIDENCE,)
             rationale = "No candidate evidence passages were supplied."
         else:
             present = {code for a in assessments for code in a.codes}
+            # These two say no passage entails the claim, which is false claim-wide
+            # once any passage passes the test (§13.1).
+            if any(a.passes_entailment for a in assessments):
+                present -= {ReasonCode.INSUFFICIENT_ENTAILMENT, ReasonCode.NEUTRAL_EVIDENCE}
             codes = tuple(c for c in ReasonCode if c in present)
             rationale = (
                 "No passage independently supports or contradicts the claim; "

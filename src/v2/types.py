@@ -79,6 +79,40 @@ class Mode(str, Enum):
     INDEPENDENT_CONTROL = "independent_control"
 
 
+# (has_support, has_contradiction) -> verdict, the §11.2 decision matrix.
+_VERDICT_MATRIX = {
+    (True, True): Verdict.CONFLICTING_EVIDENCE,
+    (True, False): Verdict.SUPPORTED,
+    (False, True): Verdict.CONTRADICTED,
+    (False, False): Verdict.INSUFFICIENT_EVIDENCE,
+}
+
+
+def resolve_verdict(has_support: bool, has_contradiction: bool) -> Verdict:
+    return _VERDICT_MATRIX[(bool(has_support), bool(has_contradiction))]
+
+
+_NUMERIC_REASON_CODES = frozenset(
+    {
+        ReasonCode.COMPETING_VALUES,
+        ReasonCode.LOCAL_REPLACEMENT,
+        ReasonCode.NUMERIC_MISMATCH,
+        ReasonCode.NUMERIC_UNRESOLVED,
+    }
+)
+_COMPARISON_CONFIGURATIONS = frozenset(
+    {"v1_baseline", "v2_independent_control", "v2_coherent"}
+)
+_SHARED_DECISION_FIELDS = (
+    "status",
+    "configuration_version",
+    "supporting_evidence",
+    "primary_supporting_evidence",
+    "contradicting_evidence",
+    "primary_contradicting_evidence",
+)
+
+
 class FeatureState(str, Enum):
     APPLICABLE = "applicable"
     NOT_APPLICABLE = "not_applicable"
@@ -525,6 +559,18 @@ class NumericFact:
             raise ValueError("numeric fact rule_id must be a string")
 
 
+def _fact_spans(fact: NumericFact) -> list[Span]:
+    spans = [fact.span, fact.replaces, *(qualifier.span for qualifier in fact.qualifiers)]
+    return [span for span in spans if span is not None]
+
+
+def _numeric_reason_codes(value: object, field: str) -> None:
+    codes = _enum_tuple(value, ReasonCode, field)
+    foreign = [code.value for code in codes if code not in _NUMERIC_REASON_CODES]
+    if foreign:
+        raise ValueError(f"{field} has non-numeric codes: {', '.join(foreign)}")
+
+
 @dataclass(frozen=True)
 class NumericFactResult:
     fact: NumericFact
@@ -546,7 +592,7 @@ class NumericFactResult:
             raise ValueError("matched_fact must be a NumericFact or None")
         if not isinstance(self.rule_id, str):
             raise ValueError("fact result rule_id must be a string")
-        _enum_tuple(self.reason_codes, ReasonCode, "fact result reason_codes")
+        _numeric_reason_codes(self.reason_codes, "fact result reason_codes")
 
 
 @dataclass(frozen=True)
@@ -559,9 +605,11 @@ class Numeric:
     def __post_init__(self) -> None:
         _enum_value(self.state, NumericState, "numeric state")
         _tuple_of(self.facts, NumericFactResult, "numeric facts")
-        _enum_tuple(self.reason_codes, ReasonCode, "numeric reason_codes")
+        _numeric_reason_codes(self.reason_codes, "numeric reason_codes")
 
         if self.state is NumericState.NOT_APPLICABLE:
+            if self.reason_codes:
+                raise ValueError("NOT_APPLICABLE numeric verification cannot carry reason codes")
             if self.coverage is not None or self.facts:
                 raise ValueError(
                     "NOT_APPLICABLE numeric verification requires no facts and no coverage"
@@ -648,16 +696,51 @@ class PassageObservation:
             raise ValueError("observation claim must be a PreparedClaim")
         if not isinstance(self.passage, Passage):
             raise ValueError("observation passage must be a Passage")
-        for field in (
-            "nli_forward",
-            "nli_reverse",
-            "grounding",
-            "identity",
-            "numeric",
-            "incompatibility",
+        if self.passage.lineage.source_version is None:
+            raise ValueError("observation passage lineage must record a source_version")
+        for field, payload_type in (
+            ("nli_forward", NliScores),
+            ("nli_reverse", NliScores),
+            ("grounding", Grounding),
+            ("identity", Identity),
+            ("numeric", Numeric),
+            ("incompatibility", Incompatibility),
         ):
-            if not isinstance(getattr(self, field), Measurement):
+            measurement = getattr(self, field)
+            if not isinstance(measurement, Measurement):
                 raise ValueError(f"observation {field} must be a Measurement")
+            if measurement.value is not None and not isinstance(measurement.value, payload_type):
+                raise ValueError(f"observation {field} must hold {payload_type.__name__}")
+        self._validate_cited_spans()
+
+    def _validate_cited_spans(self) -> None:
+        """Every cited span must lie inside the frozen text it refers to (§10.4)."""
+
+        claim_spans: list[Span] = []
+        passage_spans: list[Span] = []
+        if self.incompatibility.value is not None:
+            claim_spans.extend(self.incompatibility.value.claim_spans)
+            passage_spans.extend(self.incompatibility.value.passage_spans)
+        if self.identity.value is not None:
+            for binding in self.identity.value.bindings:
+                claim_spans.append(binding.claim_span)
+                if binding.passage_span is not None:
+                    passage_spans.append(binding.passage_span)
+        if self.numeric.value is not None:
+            for result in self.numeric.value.facts:
+                claim_spans.extend(_fact_spans(result.fact))
+                if result.passage_span is not None:
+                    passage_spans.append(result.passage_span)
+                if result.matched_fact is not None:
+                    passage_spans.extend(_fact_spans(result.matched_fact))
+
+        for spans, text, label in (
+            (claim_spans, self.claim.original_text, "claim"),
+            (passage_spans, self.passage.text, "passage"),
+        ):
+            for span in spans:
+                if span[1] > len(text):
+                    raise ValueError(f"{label} span {span} is out of bounds for its text")
 
     @property
     def claim_id(self) -> str:
@@ -838,22 +921,15 @@ class V2Decision:
                     raise ValueError(
                         "split_only must mark qualifying contributors without an independent supporter"
                     )
-                if cc.split_only and ReasonCode.DIRECT_SUPPORT in self.reason_codes:
+                emitted = (*self.reason_codes, *(r.code for r in self.passage_reasons))
+                if cc.split_only and ReasonCode.DIRECT_SUPPORT in emitted:
                     raise ValueError("split-only support cannot emit DIRECT_SUPPORT")
             has_support = bool(self.supporting_evidence) or (
                 cc is not None and cc.split_only
             )
 
         if self.status is Status.COMPLETE:
-            has_contradiction = bool(self.contradicting_evidence)
-            if has_support and has_contradiction:
-                expected = Verdict.CONFLICTING_EVIDENCE
-            elif has_support:
-                expected = Verdict.SUPPORTED
-            elif has_contradiction:
-                expected = Verdict.CONTRADICTED
-            else:
-                expected = Verdict.INSUFFICIENT_EVIDENCE
+            expected = resolve_verdict(has_support, bool(self.contradicting_evidence))
             if self.verdict is not expected:
                 raise ValueError("verdict is inconsistent with cited evidence and mode")
 
@@ -980,6 +1056,16 @@ class ComparisonRecord:
         configurations = [entry.configuration for entry in self.processing_time]
         if len(configurations) != len(set(configurations)):
             raise ValueError("processing_time contains duplicate configurations")
+        if set(configurations) != _COMPARISON_CONFIGURATIONS:
+            raise ValueError(
+                "processing_time must time exactly these configurations: "
+                + ", ".join(sorted(_COMPARISON_CONFIGURATIONS))
+            )
+
+        # §15.2: the two V2 configurations differ only in support qualification.
+        for field in _SHARED_DECISION_FIELDS:
+            if getattr(self.control_decision, field) != getattr(self.coherent_decision, field):
+                raise ValueError(f"control and coherent decisions must agree on {field}")
 
         coherent_label = (
             self.coherent_decision.verdict.value

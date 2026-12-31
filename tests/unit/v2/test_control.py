@@ -40,6 +40,7 @@ def test_split_support_is_control_supported_but_coherent_insufficient(v2_config,
     assert contributors.contradicting_evidence == ()
     split_reasons = {r.passage_id for r in control.passage_reasons if r.code is ReasonCode.SPLIT_CONTRIBUTORS}
     assert split_reasons == {"p_a", "p_b"}
+    assert ReasonCode.DIRECT_SUPPORT not in {r.code for r in control.passage_reasons}
 
 
 @pytest.mark.hd("HD-060")

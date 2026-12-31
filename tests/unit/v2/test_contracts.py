@@ -111,7 +111,7 @@ def make_numeric() -> Numeric:
         quantity=NumericInterval(Decimal("20"), Decimal("20")),
         unit="people",
         qualifiers=(NumericQualifier("temporal", "2020", (28, 32)),),
-        span=(15, 33),
+        span=(14, 32),
         replaces=None,
         rule_id="numeric.extract.v1",
     )
@@ -119,7 +119,7 @@ def make_numeric() -> Numeric:
         fact=fact,
         result=FactResult.Match,
         rationale="The same headcount is asserted for 2020.",
-        passage_span=(15, 33),
+        passage_span=(14, 32),
         matched_fact=fact,
         rule_id="numeric.compare.v1",
         reason_codes=(),
@@ -282,6 +282,55 @@ def make_v1_missing(**overrides) -> V1Result:
     return V1Result(**values)
 
 
+def make_coherent_insufficient(**overrides) -> V2Decision:
+    values = dict(
+        verdict=Verdict.INSUFFICIENT_EVIDENCE,
+        supporting_evidence=(),
+        primary_supporting_evidence=None,
+        reason_codes=(ReasonCode.INSUFFICIENT_GROUNDING,),
+        passage_reasons=(),
+        rationale="No passage independently supports the claim.",
+    )
+    values.update(overrides)
+    return make_coherent_decision(**values)
+
+
+def make_supported_control(**overrides) -> V2Decision:
+    """A control decision where passage p1 passes both tests on its own."""
+
+    values = dict(
+        supporting_evidence=("p1",),
+        primary_supporting_evidence="p1",
+        control_contributors=ControlContributors(
+            entailment=ScoredPassage("p1", 0.91),
+            grounding=ScoredPassage("p1", 0.72),
+            contradicting_evidence=(),
+            same_passage_support=True,
+            split_only=False,
+        ),
+        reason_codes=(ReasonCode.DIRECT_SUPPORT,),
+        passage_reasons=(),
+        rationale="Passage p1 independently supports the claim.",
+    )
+    values.update(overrides)
+    return make_control_decision(**values)
+
+
+def pair_comparison(control: V2Decision, coherent: V2Decision) -> ComparisonRecord:
+    """Comparison whose change flags agree with the pair, so only the pair is under test."""
+
+    base = make_comparison()
+    coherent_label = coherent.verdict.value if coherent.verdict else None
+    control_label = control.verdict.value if control.verdict else None
+    return dataclasses.replace(
+        base,
+        control_decision=control,
+        coherent_decision=coherent,
+        changed_v1_to_coherent=base.v1.verdict != coherent_label,
+        changed_control_to_coherent=control_label != coherent_label,
+    )
+
+
 def make_comparison() -> ComparisonRecord:
     return ComparisonRecord(
         claim_id="c1",
@@ -295,9 +344,9 @@ def make_comparison() -> ComparisonRecord:
         ),
         v1=make_v1_fallback(),
         control_decision=make_control_decision(),
-        coherent_decision=make_coherent_decision(),
+        coherent_decision=make_coherent_insufficient(),
         changed_v1_to_coherent=True,
-        changed_control_to_coherent=False,
+        changed_control_to_coherent=True,
         reference_judgment=Verdict.SUPPORTED,
         processing_time=(
             ProcessingTime("v1_baseline", 0.125),
@@ -431,14 +480,14 @@ def test_nested_observation_round_trip_preserves_types_and_provenance() -> None:
 def test_observation_embeds_distinct_original_and_effective_texts() -> None:
     claim = dataclasses.replace(
         make_claim(),
-        original_text="It employed 20 people in 2020.",
+        original_text="They employed 20 people in 2020.",
         effective_hypothesis="Vale employed 20 people in 2020.",
     )
     observation = dataclasses.replace(make_observation(), claim=claim)
 
     restored = loads(dumps(observation), PassageObservation)
 
-    assert restored.claim.original_text == "It employed 20 people in 2020."
+    assert restored.claim.original_text == "They employed 20 people in 2020."
     assert restored.claim.effective_hypothesis == "Vale employed 20 people in 2020."
     assert restored.claim.original_text != restored.claim.effective_hypothesis
     assert restored == observation
@@ -857,12 +906,12 @@ def test_comparison_record_round_trip_exposes_every_outcome() -> None:
     assert "NLI detector" in restored.v1_cause
     assert restored.control_verdict is Verdict.SUPPORTED
     assert restored.control_status is Status.COMPLETE
-    assert restored.coherent_verdict is Verdict.SUPPORTED
+    assert restored.coherent_verdict is Verdict.INSUFFICIENT_EVIDENCE
     assert restored.coherent_status is Status.COMPLETE
     assert restored.control_contributors is not None
     assert restored.control_contributors.split_only is True
     assert restored.control_reason_codes == (ReasonCode.SPLIT_CONTRIBUTORS,)
-    assert restored.coherent_reason_codes == (ReasonCode.DIRECT_SUPPORT,)
+    assert restored.coherent_reason_codes == (ReasonCode.INSUFFICIENT_GROUNDING,)
     assert restored.reference_judgment is Verdict.SUPPORTED
     assert restored.processing_time[0].configuration == "v1_baseline"
     assert restored.original_evidence[0].field_path == "context[0]"
@@ -881,7 +930,7 @@ def test_comparison_record_keeps_missing_v1_distinct_from_fallback() -> None:
 
 def test_comparison_record_rejects_inconsistent_change_flags_and_claim_ids() -> None:
     with pytest.raises(ValueError):
-        dataclasses.replace(make_comparison(), changed_control_to_coherent=True)
+        dataclasses.replace(make_comparison(), changed_control_to_coherent=False)
     with pytest.raises(ValueError):
         dataclasses.replace(
             make_comparison(),
@@ -1044,3 +1093,203 @@ print(json.dumps(sorted(forbidden & set(sys.modules))))
 
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout.strip().splitlines()[-1]) == []
+
+
+def _success(value) -> Measurement:
+    return Measurement(
+        MeasurementStatus.SUCCESS,
+        value,
+        (MeasurementAttempt(MeasurementStatus.SUCCESS),),
+        False,
+        None,
+    )
+
+
+def test_observation_requires_versioned_knowledge_base_scope() -> None:
+    unversioned = dataclasses.replace(make_passage(), lineage=SourceLineage("supplied"))
+
+    assert unversioned.lineage.source_version is None  # raw passages stay representable
+    with pytest.raises(ValueError, match="source_version"):
+        dataclasses.replace(make_observation(), passage=unversioned)
+
+
+@pytest.mark.parametrize(
+    "slot",
+    ["nli_forward", "nli_reverse", "grounding", "identity", "numeric", "incompatibility"],
+)
+def test_observation_rejects_mismatched_measurement_payload(slot: str) -> None:
+    wrong = make_grounding() if slot.startswith("nli") else NliScores(0.1, 0.2, 0.7)
+
+    with pytest.raises(ValueError, match="must hold"):
+        dataclasses.replace(make_observation(), **{slot: _success(wrong)})
+
+
+# The claim text has 32 characters and the passage text 47.
+_OUT_OF_CLAIM = (0, 33)
+_OUT_OF_PASSAGE = (40, 48)
+
+
+def _bad_incompatibility(**spans) -> Incompatibility:
+    values = dict(claim_spans=((0, 4),), passage_spans=((0, 4),))
+    values.update(spans)
+    return Incompatibility(True, "subject", reason="Direct denial.", **values)
+
+
+def _bad_identity(**spans) -> Identity:
+    identity = make_observation().identity.value
+    return Identity(True, (dataclasses.replace(identity.bindings[0], **spans),))
+
+
+def _bad_numeric(change) -> Numeric:
+    numeric = make_numeric()
+    return dataclasses.replace(numeric, facts=(change(numeric.facts[0]),))
+
+
+def _with_fact(side: str, **changes):
+    return lambda result: dataclasses.replace(
+        result, **{side: dataclasses.replace(getattr(result, side), **changes)}
+    )
+
+
+_OUT_OF_BOUNDS = {
+    "incompatibility claim": ("incompatibility", lambda: _bad_incompatibility(claim_spans=(_OUT_OF_CLAIM,))),
+    "incompatibility passage": ("incompatibility", lambda: _bad_incompatibility(passage_spans=(_OUT_OF_PASSAGE,))),
+    "identity claim": ("identity", lambda: _bad_identity(claim_span=_OUT_OF_CLAIM)),
+    "identity passage": ("identity", lambda: _bad_identity(passage_span=_OUT_OF_PASSAGE)),
+    "numeric fact": ("numeric", lambda: _bad_numeric(_with_fact("fact", span=_OUT_OF_CLAIM))),
+    "numeric fact replaces": ("numeric", lambda: _bad_numeric(_with_fact("fact", replaces=_OUT_OF_CLAIM))),
+    "numeric fact qualifier": (
+        "numeric",
+        lambda: _bad_numeric(
+            _with_fact("fact", qualifiers=(NumericQualifier("temporal", "2020", _OUT_OF_CLAIM),))
+        ),
+    ),
+    "numeric passage": (
+        "numeric",
+        lambda: _bad_numeric(lambda result: dataclasses.replace(result, passage_span=_OUT_OF_PASSAGE)),
+    ),
+    "numeric matched fact": ("numeric", lambda: _bad_numeric(_with_fact("matched_fact", span=_OUT_OF_PASSAGE))),
+}
+
+
+@pytest.mark.parametrize("case", list(_OUT_OF_BOUNDS))
+def test_observation_rejects_out_of_bounds_cited_spans(case: str) -> None:
+    slot, build = _OUT_OF_BOUNDS[case]
+
+    with pytest.raises(ValueError, match="out of bounds"):
+        dataclasses.replace(make_observation(), **{slot: _success(build())})
+
+
+def test_replayed_observation_rejects_out_of_bounds_span() -> None:
+    observation = dataclasses.replace(
+        make_observation(), incompatibility=_success(_bad_incompatibility())
+    )
+    data = json.loads(dumps(observation))
+    data["incompatibility"]["value"]["passage_spans"] = [[1000, 1010]]
+
+    with pytest.raises(ValueError, match="out of bounds"):
+        loads(json.dumps(data), PassageObservation)
+
+
+@pytest.mark.parametrize("code", [ReasonCode.DIRECT_SUPPORT, ReasonCode.PROCESSING_FAILURE])
+def test_numeric_records_reject_non_numeric_reason_codes(code: ReasonCode) -> None:
+    numeric = make_numeric()
+
+    with pytest.raises(ValueError, match="numeric"):
+        dataclasses.replace(numeric, reason_codes=(code,))
+    with pytest.raises(ValueError, match="numeric"):
+        dataclasses.replace(numeric.facts[0], reason_codes=(code,))
+
+
+def test_not_applicable_numeric_rejects_reason_codes() -> None:
+    with pytest.raises(ValueError, match="NOT_APPLICABLE"):
+        Numeric(NumericState.NOT_APPLICABLE, None, (), (ReasonCode.NUMERIC_UNRESOLVED,))
+
+
+def test_split_only_decision_rejects_direct_support_passage_reason() -> None:
+    with pytest.raises(ValueError, match="DIRECT_SUPPORT"):
+        make_control_decision(
+            passage_reasons=(PassageReason("p2", ReasonCode.DIRECT_SUPPORT, "poisoned"),)
+        )
+
+
+def test_comparison_record_accepts_shared_independent_support() -> None:
+    record = pair_comparison(make_supported_control(), make_coherent_decision())
+
+    assert loads(dumps(record), ComparisonRecord) == record
+
+
+_IMPOSSIBLE_PAIRS = {
+    "status": lambda: (
+        make_control_decision(),
+        make_coherent_decision(
+            status=Status.INCOMPLETE,
+            verdict=None,
+            supporting_evidence=(),
+            primary_supporting_evidence=None,
+            reason_codes=(ReasonCode.PROCESSING_FAILURE,),
+        ),
+    ),
+    "configuration_version": lambda: (
+        make_control_decision(),
+        make_coherent_insufficient(configuration_version="2.0"),
+    ),
+    "supporting_evidence": lambda: (make_control_decision(), make_coherent_decision()),
+    "primary_supporting_evidence": lambda: (
+        make_supported_control(
+            supporting_evidence=("p1", "p2"),
+            primary_supporting_evidence="p2",
+        ),
+        make_coherent_decision(supporting_evidence=("p1", "p2")),
+    ),
+    "contradicting_evidence": lambda: (
+        make_control_decision(),
+        make_coherent_insufficient(
+            verdict=Verdict.CONTRADICTED,
+            contradicting_evidence=("p2",),
+            primary_contradicting_evidence="p2",
+        ),
+    ),
+    "primary_contradicting_evidence": lambda: (
+        make_supported_control(
+            verdict=Verdict.CONFLICTING_EVIDENCE,
+            contradicting_evidence=("p2", "p3"),
+            primary_contradicting_evidence="p2",
+            control_contributors=ControlContributors(
+                entailment=ScoredPassage("p1", 0.91),
+                grounding=ScoredPassage("p1", 0.72),
+                contradicting_evidence=("p2", "p3"),
+                same_passage_support=True,
+                split_only=False,
+            ),
+        ),
+        make_coherent_decision(
+            verdict=Verdict.CONFLICTING_EVIDENCE,
+            contradicting_evidence=("p2", "p3"),
+            primary_contradicting_evidence="p3",
+        ),
+    ),
+}
+
+
+@pytest.mark.parametrize("field", list(_IMPOSSIBLE_PAIRS))
+def test_comparison_record_rejects_impossible_decision_pairs(field: str) -> None:
+    control, coherent = _IMPOSSIBLE_PAIRS[field]()
+
+    with pytest.raises(ValueError, match=f"must agree on {field}"):
+        pair_comparison(control, coherent)
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        (),
+        ("v1_baseline", "v2_coherent"),
+        ("v1_baseline", "v2_independent_control", "v2_coherent", "other"),
+    ],
+)
+def test_comparison_record_requires_timing_for_each_configuration(names) -> None:
+    timings = tuple(ProcessingTime(name, 0.1) for name in names)
+
+    with pytest.raises(ValueError, match="processing_time must"):
+        dataclasses.replace(make_comparison(), processing_time=timings)

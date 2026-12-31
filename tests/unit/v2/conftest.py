@@ -27,6 +27,7 @@ from src.v2 import (
     Passage,
     PassageObservation,
     PreparedClaim,
+    SourceLineage,
     load_v2_config,
 )
 
@@ -116,6 +117,7 @@ def _build_observation(
     identity_status="success",
     numeric_status="success",
     incompatibility_status="success",
+    source_version: str | None = "kb-v1",
 ) -> PassageObservation:
     if claim is None:
         original = "Vale employed 20 people in 2020."
@@ -143,7 +145,7 @@ def _build_observation(
             if retrieval_scores is not None
             else ({"dense": 0.9} if retrieval_source == "dense" else {})
         ),
-        lineage="independent supplied source",
+        lineage=SourceLineage("independent supplied source", source_version=source_version),
     )
 
     if grounding is None:
@@ -198,8 +200,8 @@ def _build_observation(
     incompatibility_value = Incompatibility(
         proven=incompatible,
         refuted_role="completion year" if incompatible else None,
-        claim_spans=((0, 20),) if incompatible else (),
-        passage_spans=((0, 20),) if incompatible else (),
+        claim_spans=((0, min(20, len(claim.original_text))),) if incompatible else (),
+        passage_spans=((0, min(20, len(passage_text))),) if incompatible else (),
         reason="Direct denial of the asserted role."
         if incompatible
         else "No refutation established.",

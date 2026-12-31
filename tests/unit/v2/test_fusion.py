@@ -454,6 +454,7 @@ def test_numeric_reason_codes_carry_onto_passage(v2_config, make_observation):
     assert ReasonCode.COMPETING_VALUES in decision.reason_codes
 
 
+@pytest.mark.hd("HD-015")
 def test_exact_duplicate_observations_add_no_weight(v2_config, make_observation):
     obs = make_observation("p1")
     single = decide(obs.claim, [obs], v2_config, Mode.COHERENT)
@@ -516,3 +517,41 @@ def test_serialized_decision_replay_is_identical(v2_config, make_observation):
 
     assert dumps(first) == dumps(second)
     assert loads(dumps(first), V2Decision) == first
+
+
+@pytest.mark.parametrize(
+    ("b_entailment", "b_neutral"),
+    [(0.55, 0.40), (0.01, 0.97)],
+    ids=["weak-entailment", "neutral"],
+)
+def test_claim_reasons_do_not_deny_entailment_another_passage_passed(
+    v2_config, make_observation, b_entailment, b_neutral
+):
+    a = make_observation("p_a", entailment=0.90, grounding=0.35)
+    b = make_observation(
+        "p_b",
+        entailment=b_entailment,
+        contradiction=0.02,
+        neutral=b_neutral,
+        grounding=0.79,
+    )
+    decision = decide(a.claim, [a, b], v2_config, Mode.COHERENT)
+
+    assert decision.verdict is Verdict.INSUFFICIENT_EVIDENCE
+    assert decision.reason_codes == (ReasonCode.INSUFFICIENT_GROUNDING,)
+    b_code = (
+        ReasonCode.NEUTRAL_EVIDENCE if b_neutral > 0.5 else ReasonCode.INSUFFICIENT_ENTAILMENT
+    )
+    assert [(r.passage_id, r.code) for r in decision.passage_reasons] == [
+        ("p_a", ReasonCode.INSUFFICIENT_GROUNDING),
+        ("p_b", b_code),
+    ]
+
+
+@pytest.mark.parametrize("mode", list(Mode))
+def test_mixed_knowledge_base_versions_are_rejected(v2_config, make_observation, mode):
+    a = make_observation("p_a", source_version="kb-v1")
+    b = make_observation("p_b", source_version="kb-v2")
+
+    with pytest.raises(ValueError, match="source_version"):
+        decide(a.claim, [a, b], v2_config, mode)
