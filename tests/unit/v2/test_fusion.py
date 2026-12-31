@@ -481,10 +481,8 @@ def test_invalid_inputs_raise_value_error(v2_config, make_observation):
         decide(base.claim, [base, same_id_other_scores], v2_config, Mode.COHERENT)
 
 
-def test_control_mode_and_unknown_mode_rejected(v2_config, make_observation):
+def test_unknown_mode_rejected(v2_config, make_observation):
     claim = make_observation("p1").claim
-    with pytest.raises(NotImplementedError):
-        decide(claim, [], v2_config, Mode.INDEPENDENT_CONTROL)
     with pytest.raises(ValueError):
         decide(claim, [], v2_config, "not-a-mode")
 

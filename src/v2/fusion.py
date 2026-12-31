@@ -1,18 +1,21 @@
-"""Passage rules and claim-level fusion for V2 Coherent (HD-V2-001 §§10–13).
+"""Passage rules and claim-level fusion for HD-V2-001 §§10–13 and §15.2.
 
-The module is model-free and deterministic.  Pool membership, the two support
-tests, contradiction votes and required-measurement failure handling live in
-shared private helpers so `V2 Independent Control` (T2b) reuses them unchanged
-and differs only in how support is qualified.
+The module is model-free and deterministic. Pool membership, the two support
+tests, contradiction votes and required-measurement failure handling are shared
+by `V2 Coherent` and `V2 Independent Control`. The control differs only in how
+support is qualified: its entailment and grounding contributors may come from
+different passages, which yields split-only support that is never presented as
+independent support.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from .config import V2Config
 from .types import (
+    ControlContributors,
     FeatureState,
     Grounding,
     Measurement,
@@ -24,6 +27,7 @@ from .types import (
     PassageReason,
     PreparedClaim,
     ReasonCode,
+    ScoredPassage,
     Status,
     V2Decision,
     Verdict,
@@ -102,6 +106,20 @@ class _PassageAssessment:
         scores = self.nli
         assert scores is not None
         return scores.contradiction
+
+
+@dataclass(frozen=True)
+class _Outcome:
+    """Shared fusion result; `Mode` only changes which support is qualified."""
+
+    verdict: Verdict
+    supporting: tuple[_PassageAssessment, ...]
+    contradicting: tuple[_PassageAssessment, ...]
+    entailment: _PassageAssessment | None
+    grounding: _PassageAssessment | None
+    split_only: bool
+    codes: tuple[ReasonCode, ...]
+    rationale: str
 
 
 def _sort_codes(codes) -> tuple[ReasonCode, ...]:
@@ -208,9 +226,6 @@ def _assess_passage(
             passes_grounding = (
                 grounding is not None and grounding.score > config.grounding_threshold
             )
-    elif in_pool:  # Defensive: in_pool already excludes missing forward NLI.
-        passes_entailment = False
-        passes_grounding = False
 
     supports = in_pool and passes_entailment and passes_grounding
     incompatibility_proven = incompatibility is not None and incompatibility.proven
@@ -265,6 +280,124 @@ def _assess_all(
     ]
 
 
+def _control_contributors(
+    assessments: Sequence[_PassageAssessment],
+) -> tuple[_PassageAssessment | None, _PassageAssessment | None]:
+    """Highest passing entailment and highest passing grounding, ties by smaller ID."""
+
+    entailment = min(
+        (a for a in assessments if a.passes_entailment),
+        key=lambda a: (-a.nli.entailment, a.passage_id),
+        default=None,
+    )
+    grounding = min(
+        (a for a in assessments if a.passes_grounding),
+        key=lambda a: (-a.grounding.score, a.passage_id),
+        default=None,
+    )
+    return entailment, grounding
+
+
+def _outcome(
+    assessments: Sequence[_PassageAssessment],
+    mode: Mode,
+) -> _Outcome:
+    supporting = tuple(
+        sorted(
+            (a for a in assessments if a.supports),
+            key=lambda a: (-a.support_rank, a.passage_id),
+        )
+    )
+    contradicting = tuple(
+        sorted(
+            (a for a in assessments if a.contradicts),
+            key=lambda a: (-a.contradiction_rank, a.passage_id),
+        )
+    )
+
+    entailment: _PassageAssessment | None = None
+    grounding: _PassageAssessment | None = None
+    if mode is Mode.INDEPENDENT_CONTROL:
+        entailment, grounding = _control_contributors(assessments)
+    split_only = entailment is not None and grounding is not None and not supporting
+
+    has_support = bool(supporting) or split_only
+    has_contradiction = bool(contradicting)
+    support_code = ReasonCode.DIRECT_SUPPORT if supporting else ReasonCode.SPLIT_CONTRIBUTORS
+
+    def support_phrase() -> str:
+        if supporting:
+            return "passage(s) " + ", ".join(sorted(a.passage_id for a in supporting))
+        return (
+            f"split contributors (entailment: {entailment.passage_id}, "
+            f"grounding: {grounding.passage_id})"
+        )
+
+    if has_support and has_contradiction:
+        verdict = Verdict.CONFLICTING_EVIDENCE
+        codes = (
+            support_code,
+            ReasonCode.DIRECT_CONTRADICTION,
+            ReasonCode.CONFLICTING_SOURCES,
+        )
+        rationale = (
+            "Qualifying support from "
+            + support_phrase()
+            + " and qualifying contradiction from passage(s) "
+            + ", ".join(sorted(a.passage_id for a in contradicting))
+            + "; neither side overrides the other."
+        )
+    elif has_support:
+        verdict = Verdict.SUPPORTED
+        codes = (support_code,)
+        if supporting:
+            rationale = (
+                f"Passage {supporting[0].passage_id} independently passes both the entailment "
+                "and grounding tests"
+                + (
+                    f"; {len(supporting)} supporting passage(s) qualify."
+                    if len(supporting) > 1
+                    else "."
+                )
+            )
+        else:
+            rationale = (
+                f"No single passage passes both tests: entailment comes from "
+                f"{entailment.passage_id} and grounding from {grounding.passage_id}, "
+                "so the support is split-only and does not establish the claim."
+            )
+    elif has_contradiction:
+        verdict = Verdict.CONTRADICTED
+        codes = (ReasonCode.DIRECT_CONTRADICTION,)
+        rationale = (
+            f"Passage {contradicting[0].passage_id} provides a qualifying contradiction "
+            "with a proven incompatibility."
+        )
+    else:
+        verdict = Verdict.INSUFFICIENT_EVIDENCE
+        if not assessments:
+            codes = (ReasonCode.NO_EVIDENCE,)
+            rationale = "No candidate evidence passages were supplied."
+        else:
+            present = {code for a in assessments for code in a.codes}
+            codes = tuple(c for c in ReasonCode if c in present)
+            rationale = (
+                "No passage independently supports or contradicts the claim; "
+                + f"{len(assessments)} candidate passage(s) were insufficient."
+            )
+
+    return _Outcome(
+        verdict=verdict,
+        supporting=supporting,
+        contradicting=contradicting,
+        entailment=entailment,
+        grounding=grounding,
+        split_only=split_only,
+        codes=codes,
+        rationale=rationale,
+    )
+
+
 def _failure_decision(
     claim: PreparedClaim,
     assessments: Sequence[_PassageAssessment],
@@ -306,81 +439,39 @@ def _failure_decision(
 
 def _passage_reasons(
     assessments: Sequence[_PassageAssessment],
+    extra: Mapping[str, ReasonCode],
 ) -> tuple[PassageReason, ...]:
     reasons: list[PassageReason] = []
     for assessment in assessments:
-        for code in assessment.codes:
+        codes = set(assessment.codes)
+        if assessment.passage_id in extra:
+            codes.add(extra[assessment.passage_id])
+        for code in _sort_codes(codes):
             reasons.append(
                 PassageReason(assessment.passage_id, code, _REASON_DETAIL.get(code, ""))
             )
     return tuple(reasons)
 
 
-def _coherent_verdict_and_codes(
-    assessments: Sequence[_PassageAssessment],
-) -> tuple[Verdict, tuple[str, ...], tuple[str, ...], str | None, str | None, tuple[ReasonCode, ...], str]:
-    supporting = sorted(
-        (a for a in assessments if a.supports),
-        key=lambda a: (-a.support_rank, a.passage_id),
-    )
-    contradicting = sorted(
-        (a for a in assessments if a.contradicts),
-        key=lambda a: (-a.contradiction_rank, a.passage_id),
-    )
-
-    supporting_ids = tuple(sorted(a.passage_id for a in supporting))
-    contradicting_ids = tuple(sorted(a.passage_id for a in contradicting))
-    primary_support = supporting[0].passage_id if supporting else None
-    primary_contradict = contradicting[0].passage_id if contradicting else None
-
-    if supporting and contradicting:
-        verdict = Verdict.CONFLICTING_EVIDENCE
-        codes = (
-            ReasonCode.DIRECT_SUPPORT,
-            ReasonCode.DIRECT_CONTRADICTION,
-            ReasonCode.CONFLICTING_SOURCES,
-        )
-        rationale = (
-            "Qualifying support from passage(s) "
-            + ", ".join(supporting_ids)
-            + " and qualifying contradiction from passage(s) "
-            + ", ".join(contradicting_ids)
-            + "; neither side overrides the other."
-        )
-    elif supporting:
-        verdict = Verdict.SUPPORTED
-        codes = (ReasonCode.DIRECT_SUPPORT,)
-        rationale = (
-            f"Passage {primary_support} independently passes both the entailment and grounding tests"
-            + (f"; {len(supporting_ids)} supporting passage(s) qualify." if len(supporting_ids) > 1 else ".")
-        )
-    elif contradicting:
-        verdict = Verdict.CONTRADICTED
-        codes = (ReasonCode.DIRECT_CONTRADICTION,)
-        rationale = (
-            f"Passage {primary_contradict} provides a qualifying contradiction with a proven incompatibility."
-        )
-    else:
-        verdict = Verdict.INSUFFICIENT_EVIDENCE
-        if not assessments:
-            codes = (ReasonCode.NO_EVIDENCE,)
-            rationale = "No candidate evidence passages were supplied."
-        else:
-            present = {code for a in assessments for code in a.codes}
-            codes = tuple(c for c in ReasonCode if c in present)
-            rationale = (
-                "No passage independently supports or contradicts the claim; "
-                + f"{len(assessments)} candidate passage(s) were insufficient."
-            )
-
-    return (
-        verdict,
-        supporting_ids,
-        contradicting_ids,
-        primary_support,
-        primary_contradict,
-        codes,
-        rationale,
+def _control_record(outcome: _Outcome, mode: Mode) -> ControlContributors | None:
+    if mode is not Mode.INDEPENDENT_CONTROL:
+        return None
+    entailment = outcome.entailment
+    grounding = outcome.grounding
+    return ControlContributors(
+        entailment=(
+            ScoredPassage(entailment.passage_id, entailment.nli.entailment)
+            if entailment is not None
+            else None
+        ),
+        grounding=(
+            ScoredPassage(grounding.passage_id, grounding.grounding.score)
+            if grounding is not None
+            else None
+        ),
+        contradicting_evidence=tuple(sorted(a.passage_id for a in outcome.contradicting)),
+        same_passage_support=bool(outcome.supporting),
+        split_only=outcome.split_only,
     )
 
 
@@ -390,12 +481,15 @@ def decide(
     config: V2Config,
     mode: Mode = Mode.COHERENT,
 ) -> V2Decision:
-    """Decide one claim from its passage observations (V2 Coherent only in T2a)."""
+    """Decide one claim from its passage observations.
+
+    `Mode.COHERENT` requires a single passage to pass both support tests.
+    `Mode.INDEPENDENT_CONTROL` also reports split-only support from separate
+    contributors, without listing them as supporting evidence.
+    """
 
     if not isinstance(mode, Mode):
         raise ValueError(f"mode must be a Mode, got {mode!r}")
-    if mode is Mode.INDEPENDENT_CONTROL:
-        raise NotImplementedError("V2 Independent Control is implemented in task T2b")
     if not isinstance(config, V2Config):
         raise ValueError("config must be a V2Config")
 
@@ -403,28 +497,28 @@ def decide(
     if any(assessment.failures for assessment in assessments):
         return _failure_decision(claim, assessments, config, mode)
 
-    (
-        verdict,
-        supporting_ids,
-        contradicting_ids,
-        primary_support,
-        primary_contradict,
-        codes,
-        rationale,
-    ) = _coherent_verdict_and_codes(assessments)
+    outcome = _outcome(assessments, mode)
+    extra: dict[str, ReasonCode] = {}
+    if outcome.split_only:
+        extra[outcome.entailment.passage_id] = ReasonCode.SPLIT_CONTRIBUTORS
+        extra[outcome.grounding.passage_id] = ReasonCode.SPLIT_CONTRIBUTORS
 
     return V2Decision(
         claim_id=claim.claim_id,
         status=Status.COMPLETE,
-        verdict=verdict,
-        supporting_evidence=supporting_ids,
-        contradicting_evidence=contradicting_ids,
-        primary_supporting_evidence=primary_support,
-        primary_contradicting_evidence=primary_contradict,
-        control_contributors=None,
-        reason_codes=codes,
-        passage_reasons=_passage_reasons(assessments),
-        rationale=rationale,
+        verdict=outcome.verdict,
+        supporting_evidence=tuple(sorted(a.passage_id for a in outcome.supporting)),
+        contradicting_evidence=tuple(sorted(a.passage_id for a in outcome.contradicting)),
+        primary_supporting_evidence=(
+            outcome.supporting[0].passage_id if outcome.supporting else None
+        ),
+        primary_contradicting_evidence=(
+            outcome.contradicting[0].passage_id if outcome.contradicting else None
+        ),
+        control_contributors=_control_record(outcome, mode),
+        reason_codes=outcome.codes,
+        passage_reasons=_passage_reasons(assessments, extra),
+        rationale=outcome.rationale,
         diagnostic_signals=(),
         configuration_version=config.version,
         mode=mode,
