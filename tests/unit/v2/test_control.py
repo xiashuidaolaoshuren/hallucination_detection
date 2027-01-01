@@ -6,7 +6,7 @@ import random
 
 import pytest
 
-from src.v2 import Mode, ReasonCode, Status, Verdict
+from src.v2 import Mode, NumericState, ReasonCode, Status, Verdict
 from src.v2.fusion import decide
 
 
@@ -179,6 +179,99 @@ def test_control_never_lists_a_contributor_as_supporting(v2_config, make_observa
     assert decision.primary_supporting_evidence is None
     assert "p_a" not in decision.supporting_evidence
     assert "p_b" not in decision.supporting_evidence
+
+
+def test_split_only_support_propagates_replacement_without_promoting_contributors(
+    v2_config, make_observation
+):
+    a = make_observation(
+        "p_a",
+        entailment=0.91,
+        grounding=0.35,
+        numeric_state=NumericState.MATCH,
+        numeric_reason_codes=(ReasonCode.LOCAL_REPLACEMENT,),
+    )
+    b = make_observation("p_b", entailment=0.01, contradiction=0.02, neutral=0.97, grounding=0.79)
+
+    coherent, control = _coherent_and_control(a.claim, [a, b], v2_config)
+
+    assert coherent.verdict is Verdict.INSUFFICIENT_EVIDENCE
+    assert control.verdict is Verdict.SUPPORTED
+    assert control.supporting_evidence == ()
+    assert control.primary_supporting_evidence is None
+    assert control.control_contributors.split_only is True
+    assert control.control_contributors.same_passage_support is False
+    assert control.reason_codes == (
+        ReasonCode.LOCAL_REPLACEMENT,
+        ReasonCode.SPLIT_CONTRIBUTORS,
+    )
+    assert ReasonCode.DIRECT_SUPPORT not in control.reason_codes
+    assert ReasonCode.DIRECT_SUPPORT not in {r.code for r in control.passage_reasons}
+    split_reasons = {
+        r.passage_id for r in control.passage_reasons if r.code is ReasonCode.SPLIT_CONTRIBUTORS
+    }
+    assert split_reasons == {"p_a", "p_b"}
+    a_codes = [r.code for r in control.passage_reasons if r.passage_id == "p_a"]
+    assert a_codes.count(ReasonCode.LOCAL_REPLACEMENT) == 1
+
+
+def test_split_only_conflict_propagates_contributor_replacement(v2_config, make_observation):
+    a = make_observation(
+        "p_a",
+        entailment=0.91,
+        grounding=0.35,
+        numeric_state=NumericState.MATCH,
+        numeric_reason_codes=(ReasonCode.LOCAL_REPLACEMENT,),
+    )
+    c = make_observation(
+        "p_c",
+        entailment=0.05,
+        contradiction=0.88,
+        neutral=0.07,
+        grounding=0.79,
+        incompatible=True,
+    )
+
+    coherent, control = _coherent_and_control(a.claim, [a, c], v2_config)
+
+    assert coherent.verdict is Verdict.CONTRADICTED
+    assert control.verdict is Verdict.CONFLICTING_EVIDENCE
+    assert control.supporting_evidence == ()
+    assert control.contradicting_evidence == ("p_c",)
+    assert control.control_contributors.split_only is True
+    assert control.control_contributors.entailment.passage_id == "p_a"
+    assert control.control_contributors.grounding.passage_id == "p_c"
+    assert control.reason_codes == (
+        ReasonCode.DIRECT_CONTRADICTION,
+        ReasonCode.CONFLICTING_SOURCES,
+        ReasonCode.LOCAL_REPLACEMENT,
+        ReasonCode.SPLIT_CONTRIBUTORS,
+    )
+    assert ReasonCode.DIRECT_SUPPORT not in control.reason_codes
+
+
+def test_nonessential_contributors_do_not_leak_numeric_reasons_when_same_passage_supports(
+    v2_config, make_observation
+):
+    a = make_observation(
+        "p_a",
+        entailment=0.95,
+        grounding=0.40,
+        numeric_state=NumericState.MATCH,
+        numeric_reason_codes=(ReasonCode.LOCAL_REPLACEMENT,),
+    )
+    b = make_observation("p_b", entailment=0.05, contradiction=0.02, neutral=0.93, grounding=0.90)
+    c = make_observation("p_c", entailment=0.80, grounding=0.85)
+
+    control = decide(a.claim, [a, b, c], v2_config, Mode.INDEPENDENT_CONTROL)
+
+    assert control.verdict is Verdict.SUPPORTED
+    assert control.supporting_evidence == ("p_c",)
+    assert control.control_contributors.same_passage_support is True
+    assert control.control_contributors.split_only is False
+    assert control.reason_codes == (ReasonCode.DIRECT_SUPPORT,)
+    a_codes = [r.code for r in control.passage_reasons if r.passage_id == "p_a"]
+    assert ReasonCode.LOCAL_REPLACEMENT in a_codes
 
 
 def test_coherent_supported_implies_control_supported_randomized(v2_config, make_observation):

@@ -580,6 +580,7 @@ class NumericFactResult:
     matched_fact: NumericFact | None = None
     rule_id: str = ""
     reason_codes: tuple[ReasonCode, ...] = ()
+    competing_spans: tuple[Span, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.fact, NumericFact):
@@ -593,6 +594,33 @@ class NumericFactResult:
         if not isinstance(self.rule_id, str):
             raise ValueError("fact result rule_id must be a string")
         _numeric_reason_codes(self.reason_codes, "fact result reason_codes")
+        if not isinstance(self.competing_spans, tuple):
+            raise ValueError("fact result competing_spans must be a tuple")
+        spans = tuple(
+            _span(span, "fact result competing span") for span in self.competing_spans
+        )
+        if len(set(spans)) != len(spans):
+            raise ValueError("fact result competing_spans must be distinct")
+        marked = ReasonCode.COMPETING_VALUES in self.reason_codes
+        if spans:
+            if len(spans) < 2:
+                raise ValueError(
+                    "competing numeric values require at least two distinct competing spans"
+                )
+            if not marked:
+                raise ValueError(
+                    "competing spans require the COMPETING_VALUES reason code"
+                )
+            if self.result is not FactResult.UNRESOLVED:
+                raise ValueError("competing spans require an UNRESOLVED numeric fact")
+            if self.passage_span is not None or self.matched_fact is not None:
+                raise ValueError(
+                    "competing spans retain both values without selecting a winner"
+                )
+        elif marked:
+            raise ValueError(
+                "COMPETING_VALUES requires at least two distinct competing spans"
+            )
 
 
 @dataclass(frozen=True)
@@ -606,6 +634,13 @@ class Numeric:
         _enum_value(self.state, NumericState, "numeric state")
         _tuple_of(self.facts, NumericFactResult, "numeric facts")
         _numeric_reason_codes(self.reason_codes, "numeric reason_codes")
+        if ReasonCode.COMPETING_VALUES in self.reason_codes and not any(
+            ReasonCode.COMPETING_VALUES in fact.reason_codes and fact.competing_spans
+            for fact in self.facts
+        ):
+            raise ValueError(
+                "numeric COMPETING_VALUES reason code requires a fact with competing spans"
+            )
 
         if self.state is NumericState.NOT_APPLICABLE:
             if self.reason_codes:
@@ -729,6 +764,7 @@ class PassageObservation:
         if self.numeric.value is not None:
             for result in self.numeric.value.facts:
                 claim_spans.extend(_fact_spans(result.fact))
+                passage_spans.extend(result.competing_spans)
                 if result.passage_span is not None:
                     passage_spans.append(result.passage_span)
                 if result.matched_fact is not None:
@@ -987,6 +1023,18 @@ class ProcessingTime:
         object.__setattr__(self, "seconds", seconds)
 
 
+def _v1_outcome(result: V1Result) -> tuple[str, str]:
+    if result.verdict is not None:
+        return ("verdict", result.verdict)
+    return ("status", result.status.value)
+
+
+def _v2_outcome(decision: V2Decision) -> tuple[str, str]:
+    if decision.verdict is not None:
+        return ("verdict", decision.verdict.value)
+    return ("status", decision.status.value)
+
+
 @dataclass(frozen=True)
 class ComparisonRecord:
     claim_id: str
@@ -1067,21 +1115,15 @@ class ComparisonRecord:
             if getattr(self.control_decision, field) != getattr(self.coherent_decision, field):
                 raise ValueError(f"control and coherent decisions must agree on {field}")
 
-        coherent_label = (
-            self.coherent_decision.verdict.value
-            if self.coherent_decision.verdict is not None
-            else None
-        )
-        control_label = (
-            self.control_decision.verdict.value
-            if self.control_decision.verdict is not None
-            else None
-        )
-        if self.changed_v1_to_coherent != (self.v1.verdict != coherent_label):
-            raise ValueError("changed_v1_to_coherent disagrees with the recorded verdicts")
-        if self.changed_control_to_coherent != (control_label != coherent_label):
+        coherent_outcome = _v2_outcome(self.coherent_decision)
+        control_outcome = _v2_outcome(self.control_decision)
+        if self.changed_v1_to_coherent != (_v1_outcome(self.v1) != coherent_outcome):
             raise ValueError(
-                "changed_control_to_coherent disagrees with the recorded verdicts"
+                "changed_v1_to_coherent disagrees with the recorded outcomes"
+            )
+        if self.changed_control_to_coherent != (control_outcome != coherent_outcome):
+            raise ValueError(
+                "changed_control_to_coherent disagrees with the recorded outcomes"
             )
 
     def _cited_passage_ids(self) -> set[str]:

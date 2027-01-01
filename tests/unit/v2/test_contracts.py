@@ -1293,3 +1293,275 @@ def test_comparison_record_requires_timing_for_each_configuration(names) -> None
 
     with pytest.raises(ValueError, match="processing_time must"):
         dataclasses.replace(make_comparison(), processing_time=timings)
+
+
+def _competing_result(**overrides) -> NumericFactResult:
+    fact = make_numeric().facts[0].fact
+    values = dict(
+        fact=fact,
+        result=FactResult.UNRESOLVED,
+        rationale="The passage asserts both 20 and 35 for the same headcount.",
+        passage_span=None,
+        matched_fact=None,
+        rule_id="numeric.compare.v1",
+        reason_codes=(ReasonCode.COMPETING_VALUES,),
+        competing_spans=((14, 16), (36, 38)),
+    )
+    values.update(overrides)
+    return NumericFactResult(**values)
+
+
+def _competing_numeric(result: NumericFactResult | None = None) -> Numeric:
+    return Numeric(
+        NumericState.UNRESOLVED,
+        0.0,
+        (result if result is not None else _competing_result(),),
+        (ReasonCode.COMPETING_VALUES,),
+    )
+
+
+def test_competing_numeric_spans_round_trip_without_selecting_a_winner() -> None:
+    observation = dataclasses.replace(
+        make_observation(), numeric=_success(_competing_numeric())
+    )
+
+    restored = loads(dumps(observation), PassageObservation)
+
+    assert restored == observation
+    numeric = restored.numeric.value
+    assert isinstance(numeric, Numeric)
+    result = numeric.facts[0]
+    assert result.result is FactResult.UNRESOLVED
+    assert result.competing_spans == ((14, 16), (36, 38))
+    assert result.passage_span is None
+    assert result.matched_fact is None
+    assert result.reason_codes == (ReasonCode.COMPETING_VALUES,)
+    assert numeric.reason_codes == (ReasonCode.COMPETING_VALUES,)
+
+
+@pytest.mark.parametrize(
+    "spans",
+    [
+        ((14, 14), (36, 38)),
+        ((16, 14), (36, 38)),
+        ((14, 16),),
+        ((14, 16), (14, 16)),
+        "not-a-tuple",
+        [(14, 16), (36, 38)],
+        ((14, 16), (36,)),
+    ],
+)
+def test_competing_spans_require_two_distinct_well_formed_spans(spans) -> None:
+    with pytest.raises(ValueError):
+        _competing_result(competing_spans=spans)
+
+
+def test_unresolved_fact_marked_competing_requires_competing_spans() -> None:
+    with pytest.raises(ValueError, match="competing"):
+        _competing_result(competing_spans=())
+
+
+def test_competing_spans_require_the_competing_values_code() -> None:
+    with pytest.raises(ValueError, match="COMPETING_VALUES"):
+        _competing_result(reason_codes=())
+
+
+@pytest.mark.parametrize("result", [FactResult.MATCH, FactResult.MISMATCH])
+def test_competing_spans_only_apply_to_unresolved_facts(result: FactResult) -> None:
+    with pytest.raises(ValueError, match="UNRESOLVED"):
+        _competing_result(result=result)
+
+
+def test_competing_spans_cannot_select_a_winner() -> None:
+    with pytest.raises(ValueError, match="winner"):
+        _competing_result(passage_span=(14, 16))
+    with pytest.raises(ValueError, match="winner"):
+        _competing_result(matched_fact=make_numeric().facts[0].fact)
+
+
+def test_aggregate_competing_code_requires_a_fact_with_competing_spans() -> None:
+    bare = _competing_result(competing_spans=(), reason_codes=())
+    with pytest.raises(ValueError, match="COMPETING_VALUES"):
+        Numeric(NumericState.UNRESOLVED, 0.0, (bare,), (ReasonCode.COMPETING_VALUES,))
+
+    backed = Numeric(
+        NumericState.UNRESOLVED,
+        0.0,
+        (_competing_result(),),
+        (ReasonCode.COMPETING_VALUES,),
+    )
+    assert backed.reason_codes == (ReasonCode.COMPETING_VALUES,)
+
+
+def test_observation_rejects_out_of_bounds_competing_spans() -> None:
+    out_of_bounds = _competing_numeric(
+        _competing_result(competing_spans=((14, 16), (40, 48)))
+    )
+
+    with pytest.raises(ValueError, match="out of bounds"):
+        dataclasses.replace(make_observation(), numeric=_success(out_of_bounds))
+
+
+def test_replayed_numeric_record_without_competing_spans_is_rejected() -> None:
+    observation = dataclasses.replace(
+        make_observation(), numeric=_success(_competing_numeric())
+    )
+    data = json.loads(dumps(observation))
+    del data["numeric"]["value"]["facts"][0]["competing_spans"]
+
+    with pytest.raises(ValueError, match="competing_spans"):
+        loads(json.dumps(data), PassageObservation)
+
+
+def test_explicit_local_replacement_round_trips_without_competing_spans() -> None:
+    numeric = make_numeric()
+    corrected_fact = dataclasses.replace(numeric.facts[0].fact, replaces=(14, 16))
+    corrected_result = dataclasses.replace(
+        numeric.facts[0],
+        fact=corrected_fact,
+        matched_fact=corrected_fact,
+        passage_span=(36, 38),
+        reason_codes=(ReasonCode.LOCAL_REPLACEMENT,),
+    )
+    corrected = Numeric(
+        NumericState.MATCH,
+        1.0,
+        (corrected_result,),
+        (ReasonCode.LOCAL_REPLACEMENT,),
+    )
+    observation = dataclasses.replace(make_observation(), numeric=_success(corrected))
+
+    restored = loads(dumps(observation), PassageObservation)
+
+    assert restored == observation
+    result = restored.numeric.value.facts[0]
+    assert result.competing_spans == ()
+    assert result.fact.replaces == (14, 16)
+    assert result.reason_codes == (ReasonCode.LOCAL_REPLACEMENT,)
+
+
+def test_schema_version_records_competing_span_contract() -> None:
+    config = load_v2_config(ROOT / "config.yaml")
+
+    assert config.rule_versions["schema"] == "v2.1"
+
+
+def make_coherent_incomplete(**overrides) -> V2Decision:
+    values = dict(
+        status=Status.INCOMPLETE,
+        verdict=None,
+        supporting_evidence=(),
+        contradicting_evidence=(),
+        primary_supporting_evidence=None,
+        primary_contradicting_evidence=None,
+        reason_codes=(ReasonCode.PROCESSING_FAILURE,),
+        passage_reasons=(
+            PassageReason("p1", ReasonCode.PROCESSING_FAILURE, "Required measurement failed."),
+        ),
+        rationale="Required verification could not be completed.",
+        diagnostic_signals=(),
+    )
+    values.update(overrides)
+    return make_coherent_decision(**values)
+
+
+def make_control_incomplete(**overrides) -> V2Decision:
+    values = dict(
+        status=Status.INCOMPLETE,
+        verdict=None,
+        supporting_evidence=(),
+        contradicting_evidence=(),
+        primary_supporting_evidence=None,
+        primary_contradicting_evidence=None,
+        control_contributors=None,
+        reason_codes=(ReasonCode.PROCESSING_FAILURE,),
+        passage_reasons=(
+            PassageReason("p1", ReasonCode.PROCESSING_FAILURE, "Required measurement failed."),
+        ),
+        rationale="Required verification could not be completed.",
+        diagnostic_signals=(),
+    )
+    values.update(overrides)
+    return make_control_decision(**values)
+
+
+def test_comparison_missing_v1_and_incomplete_v2_count_as_changed_outcomes() -> None:
+    record = dataclasses.replace(
+        make_comparison(),
+        v1=make_v1_missing(),
+        control_decision=make_control_incomplete(),
+        coherent_decision=make_coherent_incomplete(),
+        changed_v1_to_coherent=True,
+        changed_control_to_coherent=False,
+    )
+
+    restored = loads(dumps(record), ComparisonRecord)
+
+    assert restored == record
+    assert restored.v1.status is V1Status.NO_DECISION
+    assert restored.v1.verdict is None
+    assert restored.v1.cause == "V1 emitted no aggregated claim decision."
+    assert restored.control_status is Status.INCOMPLETE
+    assert restored.coherent_status is Status.INCOMPLETE
+    assert restored.changed_v1_to_coherent is True
+    assert restored.changed_control_to_coherent is False
+    with pytest.raises(ValueError, match="changed_v1_to_coherent"):
+        dataclasses.replace(record, changed_v1_to_coherent=False)
+    with pytest.raises(ValueError, match="changed_control_to_coherent"):
+        dataclasses.replace(record, changed_control_to_coherent=True)
+
+
+def test_comparison_one_missing_verdict_counts_as_changed() -> None:
+    record = dataclasses.replace(
+        make_comparison(),
+        v1=make_v1_missing(),
+        control_decision=make_supported_control(),
+        coherent_decision=make_coherent_decision(),
+        changed_v1_to_coherent=True,
+        changed_control_to_coherent=False,
+    )
+
+    assert record.changed_v1_to_coherent is True
+    assert record.changed_control_to_coherent is False
+    with pytest.raises(ValueError, match="changed_v1_to_coherent"):
+        dataclasses.replace(record, changed_v1_to_coherent=False)
+
+
+def test_comparison_actual_fallback_against_incomplete_v2_counts_as_changed() -> None:
+    record = dataclasses.replace(
+        make_comparison(),
+        v1=make_v1_fallback(),
+        control_decision=make_control_incomplete(),
+        coherent_decision=make_coherent_incomplete(),
+        changed_v1_to_coherent=True,
+        changed_control_to_coherent=False,
+    )
+
+    assert record.v1.verdict == "Low Confidence"
+    assert record.v1.fallback is True
+    assert record.changed_v1_to_coherent is True
+    with pytest.raises(ValueError, match="changed_v1_to_coherent"):
+        dataclasses.replace(record, changed_v1_to_coherent=False)
+
+
+def test_comparison_compares_actual_labels_when_both_verdicts_exist() -> None:
+    same = dataclasses.replace(
+        make_comparison(),
+        v1=V1Result("Supported", V1Status.DECIDED, False, None),
+        control_decision=make_supported_control(),
+        coherent_decision=make_coherent_decision(),
+        changed_v1_to_coherent=False,
+        changed_control_to_coherent=False,
+    )
+
+    assert same.changed_v1_to_coherent is False
+    assert same.changed_control_to_coherent is False
+    with pytest.raises(ValueError, match="changed_v1_to_coherent"):
+        dataclasses.replace(same, changed_v1_to_coherent=True)
+
+    different = dataclasses.replace(
+        same, v1=make_v1_fallback(), changed_v1_to_coherent=True
+    )
+    assert different.changed_v1_to_coherent is True
+    with pytest.raises(ValueError, match="changed_v1_to_coherent"):
+        dataclasses.replace(different, changed_v1_to_coherent=False)

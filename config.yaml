@@ -728,7 +728,7 @@ verification_v2:
     numeric: 0.30
     lexical: 0.30
   rule_versions:
-    schema: "v2.0"
+    schema: "v2.1"
     identity: "v1"
     numeric_extraction: "v1"
     numeric_comparison: "v1"

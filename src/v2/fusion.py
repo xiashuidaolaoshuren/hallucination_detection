@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from .config import V2Config
 from .types import (
     ControlContributors,
+    DiagnosticSignal,
     FeatureState,
     Grounding,
     Measurement,
@@ -31,6 +32,7 @@ from .types import (
     Status,
     V2Decision,
     Verdict,
+    _NUMERIC_REASON_CODES,
     resolve_verdict,
 )
 
@@ -200,18 +202,18 @@ def _assess_passage(
     )
     scores = observation.nli_forward.value if observation.nli_forward.status in _ACCEPTED else None
 
-    pool_reason: ReasonCode | None = None
+    pool_reasons: list[ReasonCode] = []
     if not failed:
         assert identity is not None and numeric is not None and grounding is not None
         if not identity.all_resolved:
-            pool_reason = ReasonCode.IDENTITY_UNRESOLVED
-        elif numeric.state is NumericState.MISMATCH:
-            pool_reason = ReasonCode.NUMERIC_MISMATCH
+            pool_reasons.append(ReasonCode.IDENTITY_UNRESOLVED)
+        if numeric.state is NumericState.MISMATCH:
+            pool_reasons.append(ReasonCode.NUMERIC_MISMATCH)
         elif numeric.state not in _QUALIFYING_NUMERIC:
-            pool_reason = ReasonCode.NUMERIC_UNRESOLVED
-        elif grounding.score is None:
-            pool_reason = ReasonCode.NO_APPLICABLE_GROUNDING
-    in_pool = not failed and pool_reason is None
+            pool_reasons.append(ReasonCode.NUMERIC_UNRESOLVED)
+        if grounding.score is None:
+            pool_reasons.append(ReasonCode.NO_APPLICABLE_GROUNDING)
+    in_pool = not failed and not pool_reasons
 
     passes_entailment = False
     passes_grounding = False
@@ -246,9 +248,8 @@ def _assess_passage(
             codes.append(ReasonCode.DIRECT_SUPPORT)
         if contradicts:
             codes.append(ReasonCode.DIRECT_CONTRADICTION)
-        if pool_reason is not None:
-            codes.append(pool_reason)
-        elif not supports and in_pool:
+        codes.extend(pool_reasons)
+        if in_pool and not supports and not contradicts:
             if not passes_entailment:
                 codes.append(
                     ReasonCode.NEUTRAL_EVIDENCE
@@ -261,6 +262,8 @@ def _assess_passage(
             codes.append(ReasonCode.INCOMPATIBILITY_UNPROVEN)
         if numeric is not None:
             codes.extend(numeric.reason_codes)
+            for fact in numeric.facts:
+                codes.extend(fact.reason_codes)
 
     return _PassageAssessment(
         observation=observation,
@@ -302,6 +305,17 @@ def _control_contributors(
     return entailment, grounding
 
 
+def _numeric_codes(assessments: Sequence[_PassageAssessment]) -> set[ReasonCode]:
+    """Numeric explanations contributed only by decisive passages (§13.1)."""
+
+    return {
+        code
+        for assessment in assessments
+        for code in assessment.codes
+        if code in _NUMERIC_REASON_CODES
+    }
+
+
 def _outcome(
     assessments: Sequence[_PassageAssessment],
     mode: Mode,
@@ -327,6 +341,10 @@ def _outcome(
 
     verdict = resolve_verdict(bool(supporting) or split_only, bool(contradicting))
     support_code = ReasonCode.DIRECT_SUPPORT if supporting else ReasonCode.SPLIT_CONTRIBUTORS
+    numeric_support_codes = _numeric_codes(supporting)
+    if split_only:
+        numeric_support_codes |= _numeric_codes((entailment, grounding))
+    numeric_contradiction_codes = _numeric_codes(contradicting)
 
     def support_phrase() -> str:
         if supporting:
@@ -337,10 +355,14 @@ def _outcome(
         )
 
     if verdict is Verdict.CONFLICTING_EVIDENCE:
-        codes = (
-            support_code,
-            ReasonCode.DIRECT_CONTRADICTION,
-            ReasonCode.CONFLICTING_SOURCES,
+        codes = _sort_codes(
+            (
+                support_code,
+                ReasonCode.DIRECT_CONTRADICTION,
+                ReasonCode.CONFLICTING_SOURCES,
+                *numeric_support_codes,
+                *numeric_contradiction_codes,
+            )
         )
         rationale = (
             "Qualifying support from "
@@ -350,7 +372,7 @@ def _outcome(
             + "; neither side overrides the other."
         )
     elif verdict is Verdict.SUPPORTED:
-        codes = (support_code,)
+        codes = _sort_codes((support_code, *numeric_support_codes))
         if supporting:
             rationale = (
                 f"Passage {supporting[0].passage_id} independently passes both the entailment "
@@ -368,7 +390,9 @@ def _outcome(
                 "so the support is split-only and does not establish the claim."
             )
     elif verdict is Verdict.CONTRADICTED:
-        codes = (ReasonCode.DIRECT_CONTRADICTION,)
+        codes = _sort_codes(
+            (ReasonCode.DIRECT_CONTRADICTION, *numeric_contradiction_codes)
+        )
         rationale = (
             f"Passage {contradicting[0].passage_id} provides a qualifying contradiction "
             "with a proven incompatibility."
@@ -406,6 +430,7 @@ def _failure_decision(
     assessments: Sequence[_PassageAssessment],
     config: V2Config,
     mode: Mode,
+    diagnostic_signals: tuple[DiagnosticSignal, ...],
 ) -> V2Decision:
     failing = [a for a in assessments if a.failures]
     failed_ids = [a.passage_id for a in failing]
@@ -434,7 +459,7 @@ def _failure_decision(
         reason_codes=(ReasonCode.PROCESSING_FAILURE,),
         passage_reasons=passage_reasons,
         rationale=rationale,
-        diagnostic_signals=(),
+        diagnostic_signals=diagnostic_signals,
         configuration_version=config.version,
         mode=mode,
     )
@@ -483,12 +508,15 @@ def decide(
     observations: Sequence[PassageObservation],
     config: V2Config,
     mode: Mode = Mode.COHERENT,
+    *,
+    diagnostic_signals: tuple[DiagnosticSignal, ...] = (),
 ) -> V2Decision:
     """Decide one claim from its passage observations.
 
     `Mode.COHERENT` requires a single passage to pass both support tests.
     `Mode.INDEPENDENT_CONTROL` also reports split-only support from separate
-    contributors, without listing them as supporting evidence.
+    contributors, without listing them as supporting evidence. Optional
+    `diagnostic_signals` are recorded unchanged and never affect the verdict.
     """
 
     if not isinstance(mode, Mode):
@@ -498,7 +526,7 @@ def decide(
 
     assessments = _assess_all(claim, observations, config)
     if any(assessment.failures for assessment in assessments):
-        return _failure_decision(claim, assessments, config, mode)
+        return _failure_decision(claim, assessments, config, mode, diagnostic_signals)
 
     outcome = _outcome(assessments, mode)
     extra: dict[str, ReasonCode] = {}
@@ -522,7 +550,7 @@ def decide(
         reason_codes=outcome.codes,
         passage_reasons=_passage_reasons(assessments, extra),
         rationale=outcome.rationale,
-        diagnostic_signals=(),
+        diagnostic_signals=diagnostic_signals,
         configuration_version=config.version,
         mode=mode,
     )

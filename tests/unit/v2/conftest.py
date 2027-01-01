@@ -27,6 +27,7 @@ from src.v2 import (
     Passage,
     PassageObservation,
     PreparedClaim,
+    ReasonCode,
     SourceLineage,
     load_v2_config,
 )
@@ -71,14 +72,17 @@ def _numeric(state: NumericState, reason_codes=()) -> Numeric:
         rule_id="numeric.extract.v1",
     )
 
-    def result(kind: FactResult) -> NumericFactResult:
+    def result(kind: FactResult, codes=()) -> NumericFactResult:
+        competing = ReasonCode.COMPETING_VALUES in codes
         return NumericFactResult(
             fact=fact,
             result=kind,
             rationale="fixture",
-            passage_span=(0, 4) if kind is not FactResult.UNRESOLVED else None,
+            passage_span=None if competing or kind is FactResult.UNRESOLVED else (0, 4),
             matched_fact=fact if kind is FactResult.MATCH else None,
             rule_id="numeric.compare.v1",
+            reason_codes=tuple(codes),
+            competing_spans=((0, 6), (7, 9)) if competing else (),
         )
 
     reason_codes = tuple(reason_codes)
@@ -91,7 +95,7 @@ def _numeric(state: NumericState, reason_codes=()) -> Numeric:
     if state is NumericState.PARTIAL_MATCH:
         facts = (result(FactResult.MATCH), result(FactResult.UNRESOLVED))
         return Numeric(state, 0.5, facts, reason_codes)
-    return Numeric(state, 0.0, (result(FactResult.UNRESOLVED),), reason_codes)
+    return Numeric(state, 0.0, (result(FactResult.UNRESOLVED, reason_codes),), reason_codes)
 
 
 def _build_observation(

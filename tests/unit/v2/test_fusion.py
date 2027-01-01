@@ -333,39 +333,72 @@ def test_ranking_and_deterministic_id_ties(v2_config, make_observation):
     assert tie_only.primary_contradicting_evidence == "c_low"
 
 
-@pytest.mark.hd("HD-018")
-def test_intrinsic_metadata_unavailable_keeps_verdict(v2_config, make_observation):
-    supported = decide(make_observation("p1").claim, [make_observation("p1")], v2_config, Mode.COHERENT)
-    with_unavailable = dataclasses.replace(
-        supported,
-        diagnostic_signals=(DiagnosticSignal("intrinsic_uncertainty", None, status="unavailable"),),
-    )
-    assert supported.diagnostic_signals == ()
-    assert with_unavailable.verdict is Verdict.SUPPORTED
-    assert with_unavailable.supporting_evidence == ("p1",)
-
+def _diagnostic_cases(make_observation):
+    support = make_observation("p1")
     contra = make_observation(
         "c1", entailment=0.05, contradiction=0.90, neutral=0.05, incompatible=True
     )
-    contradicted = decide(contra.claim, [contra], v2_config, Mode.COHERENT)
-    contradicted_with_signal = dataclasses.replace(
-        contradicted,
-        diagnostic_signals=(DiagnosticSignal("intrinsic_uncertainty", 0.01),),
+    broken = make_observation("bad", forward_status="failed", forward_error="NLI timeout")
+    return (
+        ("support", support.claim, [support], Verdict.SUPPORTED, Status.COMPLETE),
+        ("contradiction", contra.claim, [contra], Verdict.CONTRADICTED, Status.COMPLETE),
+        ("empty", support.claim, [], Verdict.INSUFFICIENT_EVIDENCE, Status.COMPLETE),
+        ("failure", support.claim, [support, broken], None, Status.INCOMPLETE),
     )
-    assert contradicted_with_signal.verdict is Verdict.CONTRADICTED
+
+
+def _assert_same_decision_apart_from_diagnostics(with_signals, baseline) -> None:
+    assert dataclasses.replace(
+        with_signals, diagnostic_signals=baseline.diagnostic_signals
+    ) == baseline
+    assert baseline.diagnostic_signals == ()
+
+
+@pytest.mark.hd("HD-018")
+@pytest.mark.parametrize("mode", list(Mode))
+def test_intrinsic_metadata_unavailable_keeps_verdict(v2_config, make_observation, mode):
+    signals = (DiagnosticSignal("intrinsic_uncertainty", None, status="unavailable"),)
+    for name, claim, observations, verdict, status in _diagnostic_cases(make_observation):
+        baseline = decide(claim, observations, v2_config, mode)
+        with_unavailable = decide(
+            claim, observations, v2_config, mode, diagnostic_signals=signals
+        )
+
+        _assert_same_decision_apart_from_diagnostics(with_unavailable, baseline)
+        assert with_unavailable.diagnostic_signals == signals, name
+        assert with_unavailable.status is status, name
+        assert with_unavailable.verdict is verdict, name
 
 
 @pytest.mark.hd("HD-019")
-def test_self_agreement_cannot_override_verdict(v2_config, make_observation):
-    supported = decide(make_observation("p1").claim, [make_observation("p1")], v2_config, Mode.COHERENT)
-    with_self_agreement = dataclasses.replace(
-        supported,
-        diagnostic_signals=(
-            DiagnosticSignal("self_agreement", 0.0, status="available", detail="answers disagree"),
-        ),
+@pytest.mark.parametrize("mode", list(Mode))
+def test_self_agreement_cannot_override_verdict(v2_config, make_observation, mode):
+    signals = (
+        DiagnosticSignal("self_agreement", 0.0, status="available", detail="answers disagree"),
     )
-    assert with_self_agreement.verdict is Verdict.SUPPORTED
-    assert with_self_agreement.supporting_evidence == ("p1",)
+    for name, claim, observations, verdict, status in _diagnostic_cases(make_observation):
+        baseline = decide(claim, observations, v2_config, mode)
+        with_self_agreement = decide(
+            claim, observations, v2_config, mode, diagnostic_signals=signals
+        )
+
+        _assert_same_decision_apart_from_diagnostics(with_self_agreement, baseline)
+        assert with_self_agreement.diagnostic_signals == signals, name
+        assert with_self_agreement.verdict is verdict, name
+        assert with_self_agreement.status is status, name
+
+    neutral = make_observation("p_neutral", entailment=0.10, contradiction=0.10, neutral=0.80)
+    strong = (
+        DiagnosticSignal("self_agreement", 1.0, status="available"),
+        DiagnosticSignal("intrinsic_uncertainty", 0.0, status="available"),
+    )
+    without = decide(neutral.claim, [neutral], v2_config, mode)
+    confident = decide(neutral.claim, [neutral], v2_config, mode, diagnostic_signals=strong)
+
+    _assert_same_decision_apart_from_diagnostics(confident, without)
+    assert confident.diagnostic_signals == strong
+    assert confident.verdict is Verdict.INSUFFICIENT_EVIDENCE
+    assert confident.supporting_evidence == ()
 
 
 @pytest.mark.hd("HD-020")
@@ -454,7 +487,238 @@ def test_numeric_reason_codes_carry_onto_passage(v2_config, make_observation):
     assert ReasonCode.COMPETING_VALUES in decision.reason_codes
 
 
-@pytest.mark.hd("HD-015")
+def _replace_fact_reason_codes(observation, codes, aggregate_codes=None):
+    numeric = observation.numeric.value
+    result = dataclasses.replace(numeric.facts[0], reason_codes=codes)
+    numeric_codes = numeric.reason_codes if aggregate_codes is None else aggregate_codes
+    value = dataclasses.replace(numeric, facts=(result,), reason_codes=numeric_codes)
+    return dataclasses.replace(
+        observation, numeric=dataclasses.replace(observation.numeric, value=value)
+    )
+
+
+def test_multiple_pool_gate_failures_are_all_recorded_once(v2_config, make_observation):
+    obs = make_observation(
+        "p_multi",
+        identity_resolved=False,
+        numeric_state=NumericState.MISMATCH,
+        grounding=None,
+    )
+    decision = decide(obs.claim, [obs], v2_config, Mode.COHERENT)
+
+    passage_codes = [r.code for r in decision.passage_reasons if r.passage_id == "p_multi"]
+    expected = (
+        ReasonCode.IDENTITY_UNRESOLVED,
+        ReasonCode.NUMERIC_MISMATCH,
+        ReasonCode.NO_APPLICABLE_GROUNDING,
+    )
+    for code in expected:
+        assert passage_codes.count(code) == 1, code
+    assert set(passage_codes) == set(expected)
+    assert set(decision.reason_codes) == set(expected)
+    order = list(ReasonCode)
+    assert list(decision.reason_codes) == sorted(decision.reason_codes, key=order.index)
+
+
+def test_mismatch_reason_is_recorded_without_supplied_numeric_codes(v2_config, make_observation):
+    obs = make_observation("p_mismatch", numeric_state=NumericState.MISMATCH)
+    decision = decide(obs.claim, [obs], v2_config, Mode.COHERENT)
+
+    passage_codes = [r.code for r in decision.passage_reasons if r.passage_id == "p_mismatch"]
+    assert passage_codes.count(ReasonCode.NUMERIC_MISMATCH) == 1
+    assert decision.reason_codes.count(ReasonCode.NUMERIC_MISMATCH) == 1
+
+
+def test_fact_only_numeric_codes_reach_the_passage_once(v2_config, make_observation):
+    obs = _replace_fact_reason_codes(
+        make_observation("p_fact", numeric_state=NumericState.MATCH),
+        (ReasonCode.LOCAL_REPLACEMENT,),
+        aggregate_codes=(),
+    )
+    decision = decide(obs.claim, [obs], v2_config, Mode.COHERENT)
+
+    passage_codes = [r.code for r in decision.passage_reasons if r.passage_id == "p_fact"]
+    assert passage_codes.count(ReasonCode.LOCAL_REPLACEMENT) == 1
+    assert passage_codes.count(ReasonCode.DIRECT_SUPPORT) == 1
+
+
+def test_pool_gate_reasons_deduplicate_against_numeric_codes(v2_config, make_observation):
+    obs = make_observation(
+        "p_dup",
+        numeric_state=NumericState.MISMATCH,
+        numeric_reason_codes=(ReasonCode.NUMERIC_MISMATCH,),
+    )
+    obs = _replace_fact_reason_codes(
+        obs, (ReasonCode.NUMERIC_MISMATCH,), aggregate_codes=(ReasonCode.NUMERIC_MISMATCH,)
+    )
+    decision = decide(obs.claim, [obs], v2_config, Mode.COHERENT)
+
+    passage_codes = [r.code for r in decision.passage_reasons if r.passage_id == "p_dup"]
+    assert passage_codes.count(ReasonCode.NUMERIC_MISMATCH) == 1
+    assert decision.reason_codes.count(ReasonCode.NUMERIC_MISMATCH) == 1
+
+
+def test_qualifying_contradiction_does_not_get_weak_support_diagnostics(
+    v2_config, make_observation
+):
+    qualifying = make_observation(
+        "p_contra", entailment=0.05, contradiction=0.90, neutral=0.05, incompatible=True
+    )
+    decision = decide(qualifying.claim, [qualifying], v2_config, Mode.COHERENT)
+    passage_codes = [r.code for r in decision.passage_reasons if r.passage_id == "p_contra"]
+
+    assert decision.verdict is Verdict.CONTRADICTED
+    assert decision.contradicting_evidence == ("p_contra",)
+    assert ReasonCode.DIRECT_CONTRADICTION in passage_codes
+    assert ReasonCode.INSUFFICIENT_ENTAILMENT not in passage_codes
+    assert ReasonCode.INSUFFICIENT_ENTAILMENT not in decision.reason_codes
+
+
+def test_qualifying_contradiction_keeps_control_grounding_contributor(
+    v2_config, make_observation
+):
+    qualifying = make_observation(
+        "p_contra", entailment=0.05, contradiction=0.90, neutral=0.05, incompatible=True
+    )
+    decision = decide(qualifying.claim, [qualifying], v2_config, Mode.INDEPENDENT_CONTROL)
+    passage_codes = [r.code for r in decision.passage_reasons if r.passage_id == "p_contra"]
+
+    assert decision.contradicting_evidence == ("p_contra",)
+    assert decision.control_contributors is not None
+    assert decision.control_contributors.grounding.passage_id == "p_contra"
+    assert ReasonCode.INSUFFICIENT_ENTAILMENT not in passage_codes
+
+
+@pytest.mark.parametrize("mode", list(Mode))
+def test_unproven_and_weak_passages_keep_weak_support_diagnostics(
+    v2_config, make_observation, mode
+):
+    unproven = make_observation(
+        "p_unproven", entailment=0.05, contradiction=0.90, neutral=0.05, incompatible=False
+    )
+    weak = make_observation("p_weak", entailment=0.45, contradiction=0.20, neutral=0.35)
+
+    unproven_decision = decide(unproven.claim, [unproven], v2_config, mode)
+    unproven_codes = [
+        r.code for r in unproven_decision.passage_reasons if r.passage_id == "p_unproven"
+    ]
+    assert ReasonCode.INCOMPATIBILITY_UNPROVEN in unproven_codes
+    assert ReasonCode.INSUFFICIENT_ENTAILMENT in unproven_codes
+    assert unproven_decision.verdict is Verdict.INSUFFICIENT_EVIDENCE
+
+    weak_decision = decide(weak.claim, [weak], v2_config, mode)
+    weak_codes = [r.code for r in weak_decision.passage_reasons if r.passage_id == "p_weak"]
+    assert ReasonCode.INSUFFICIENT_ENTAILMENT in weak_codes
+    assert weak_decision.verdict is Verdict.INSUFFICIENT_EVIDENCE
+
+
+def test_direct_contradiction_with_numeric_mismatch_carries_both_codes(
+    v2_config, make_observation
+):
+    obs = make_observation(
+        "p_contra",
+        text="Vale employed 35 people in 2020.",
+        entailment=0.05,
+        contradiction=0.90,
+        neutral=0.05,
+        incompatible=True,
+        numeric_state=NumericState.MISMATCH,
+        numeric_reason_codes=(ReasonCode.NUMERIC_MISMATCH,),
+    )
+    decision = decide(obs.claim, [obs], v2_config, Mode.COHERENT)
+
+    assert decision.verdict is Verdict.CONTRADICTED
+    assert decision.contradicting_evidence == ("p_contra",)
+    assert decision.supporting_evidence == ()
+    assert decision.reason_codes == (
+        ReasonCode.DIRECT_CONTRADICTION,
+        ReasonCode.NUMERIC_MISMATCH,
+    )
+    passage_codes = {r.code for r in decision.passage_reasons if r.passage_id == "p_contra"}
+    assert passage_codes == {ReasonCode.DIRECT_CONTRADICTION, ReasonCode.NUMERIC_MISMATCH}
+
+
+def test_supported_decision_carries_local_replacement_code(v2_config, make_observation):
+    obs = make_observation(
+        "p_corrected",
+        text="Vale employed 35 people in 2020, corrected to 20.",
+        numeric_state=NumericState.MATCH,
+        numeric_reason_codes=(ReasonCode.LOCAL_REPLACEMENT,),
+    )
+    decision = decide(obs.claim, [obs], v2_config, Mode.COHERENT)
+
+    assert decision.verdict is Verdict.SUPPORTED
+    assert decision.supporting_evidence == ("p_corrected",)
+    assert decision.reason_codes == (
+        ReasonCode.DIRECT_SUPPORT,
+        ReasonCode.LOCAL_REPLACEMENT,
+    )
+    passage_codes = {r.code for r in decision.passage_reasons if r.passage_id == "p_corrected"}
+    assert passage_codes == {ReasonCode.DIRECT_SUPPORT, ReasonCode.LOCAL_REPLACEMENT}
+
+
+def test_conflict_decision_uses_only_contributor_numeric_reasons(v2_config, make_observation):
+    support = make_observation("p_sup", entailment=0.90, grounding=0.80)
+    contra = make_observation(
+        "p_con", entailment=0.05, contradiction=0.90, neutral=0.05, incompatible=True
+    )
+    distractor = make_observation(
+        "p_distractor",
+        entailment=0.10,
+        contradiction=0.10,
+        neutral=0.80,
+        numeric_state=NumericState.MISMATCH,
+        numeric_reason_codes=(ReasonCode.NUMERIC_MISMATCH,),
+    )
+    decision = decide(support.claim, [distractor, contra, support], v2_config, Mode.COHERENT)
+
+    assert decision.verdict is Verdict.CONFLICTING_EVIDENCE
+    assert decision.supporting_evidence == ("p_sup",)
+    assert decision.contradicting_evidence == ("p_con",)
+    assert decision.reason_codes == (
+        ReasonCode.DIRECT_SUPPORT,
+        ReasonCode.DIRECT_CONTRADICTION,
+        ReasonCode.CONFLICTING_SOURCES,
+    )
+    assert ReasonCode.NUMERIC_MISMATCH not in decision.reason_codes
+
+    reverse = decide(support.claim, [support, contra, distractor], v2_config, Mode.COHERENT)
+    assert reverse == decision
+
+    distractor_codes = {
+        r.code for r in decision.passage_reasons if r.passage_id == "p_distractor"
+    }
+    assert ReasonCode.NUMERIC_MISMATCH in distractor_codes
+
+
+def test_conflict_decision_includes_supporter_numeric_reason(v2_config, make_observation):
+    support = make_observation(
+        "p_sup",
+        text="Vale employed 35 people in 2020, corrected to 20.",
+        entailment=0.90,
+        grounding=0.80,
+        numeric_state=NumericState.MATCH,
+        numeric_reason_codes=(ReasonCode.LOCAL_REPLACEMENT,),
+    )
+    contra = make_observation(
+        "p_con",
+        text="Vale did not employ 20 people in 2020.",
+        entailment=0.05,
+        contradiction=0.90,
+        neutral=0.05,
+        incompatible=True,
+    )
+    decision = decide(support.claim, [contra, support], v2_config, Mode.COHERENT)
+
+    assert decision.verdict is Verdict.CONFLICTING_EVIDENCE
+    assert decision.reason_codes == (
+        ReasonCode.DIRECT_SUPPORT,
+        ReasonCode.DIRECT_CONTRADICTION,
+        ReasonCode.CONFLICTING_SOURCES,
+        ReasonCode.LOCAL_REPLACEMENT,
+    )
+
+
 def test_exact_duplicate_observations_add_no_weight(v2_config, make_observation):
     obs = make_observation("p1")
     single = decide(obs.claim, [obs], v2_config, Mode.COHERENT)
