@@ -10,6 +10,7 @@ import pytest
 
 from src.v2 import (
     DiagnosticSignal,
+    DiagnosticStatus,
     Mode,
     NumericState,
     ReasonCode,
@@ -357,7 +358,7 @@ def _assert_same_decision_apart_from_diagnostics(with_signals, baseline) -> None
 @pytest.mark.hd("HD-018")
 @pytest.mark.parametrize("mode", list(Mode))
 def test_intrinsic_metadata_unavailable_keeps_verdict(v2_config, make_observation, mode):
-    signals = (DiagnosticSignal("intrinsic_uncertainty", None, status="unavailable"),)
+    signals = (DiagnosticSignal("intrinsic_uncertainty", None, status=DiagnosticStatus.UNAVAILABLE),)
     for name, claim, observations, verdict, status in _diagnostic_cases(make_observation):
         baseline = decide(claim, observations, v2_config, mode)
         with_unavailable = decide(
@@ -374,7 +375,7 @@ def test_intrinsic_metadata_unavailable_keeps_verdict(v2_config, make_observatio
 @pytest.mark.parametrize("mode", list(Mode))
 def test_self_agreement_cannot_override_verdict(v2_config, make_observation, mode):
     signals = (
-        DiagnosticSignal("self_agreement", 0.0, status="available", detail="answers disagree"),
+        DiagnosticSignal("self_agreement", 0.0, status=DiagnosticStatus.AVAILABLE, detail="answers disagree"),
     )
     for name, claim, observations, verdict, status in _diagnostic_cases(make_observation):
         baseline = decide(claim, observations, v2_config, mode)
@@ -389,8 +390,8 @@ def test_self_agreement_cannot_override_verdict(v2_config, make_observation, mod
 
     neutral = make_observation("p_neutral", entailment=0.10, contradiction=0.10, neutral=0.80)
     strong = (
-        DiagnosticSignal("self_agreement", 1.0, status="available"),
-        DiagnosticSignal("intrinsic_uncertainty", 0.0, status="available"),
+        DiagnosticSignal("self_agreement", 1.0, status=DiagnosticStatus.AVAILABLE),
+        DiagnosticSignal("intrinsic_uncertainty", 0.0, status=DiagnosticStatus.AVAILABLE),
     )
     without = decide(neutral.claim, [neutral], v2_config, mode)
     confident = decide(neutral.claim, [neutral], v2_config, mode, diagnostic_signals=strong)

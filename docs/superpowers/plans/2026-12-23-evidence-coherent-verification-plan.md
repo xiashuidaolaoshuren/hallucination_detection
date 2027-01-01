@@ -46,7 +46,7 @@ All new paths are provisional.
 
 | Task | Path | Create/modify | Responsibility |
 |---|---|---|---|
-| T1 | `src/v2/{__init__,types,config,serialization}.py` | create | Shared contracts, config loader, JSON round-trip |
+| T1 | `src/v2/{__init__,types,_validation,enums,evidence,observations,decisions,config,serialization}.py` | create | Shared contracts (focused modules + `types.py` facade), config loader, JSON round-trip |
 | T1 | `config.yaml`, `pytest.ini`, `.gitignore` | modify | `verification_v2` section, `hd` marker, `!tests/fixtures/v2/*.json` |
 | T2a, T2b | `src/v2/fusion.py` | create | T2a: pool, votes, verdicts, reasons; T2b: independent control |
 | T3 | `src/v2/numeric_compare.py` | create | Fact comparison, units, coverage, precedence |
@@ -85,7 +85,7 @@ All new paths are provisional.
 - [x] **Do:** Define the types every later task exchanges, the V2 config loader and lossless JSON serialization.
 - **Consumes:** §§7, 10.1–10.2, 13.1, 15.3.
 - **Produces:**
-  - Enums: `Verdict` (`Supported`, `Contradicted`, `Insufficient Evidence`, `Conflicting Evidence`), `Status` (`Complete`, `Incomplete`), `NumericState` (§9.3, five values), `FactResult` (`Match`, `Mismatch`, `Unresolved`), `MeasurementStatus` (`success`, `recovered`, `unavailable`, `failed`), `ReasonCode` (all 16 in §13.1), `Mode` (`coherent`, `independent_control`).
+  - Enums: `Verdict` (`Supported`, `Contradicted`, `Insufficient Evidence`, `Conflicting Evidence`), `Status` (`Complete`, `Incomplete`), `NumericState` (§9.3, five values), `FactResult` (`Match`, `Mismatch`, `Unresolved`), `MeasurementStatus` (`success`, `recovered`, `unavailable`, `failed`), `ReasonCode` (all 16 in §13.1), `Mode` (`coherent`, `independent_control`), `ComparisonConfiguration` (`v1_baseline`, `v2_independent_control`, `v2_coherent`), `DiagnosticStatus` (`available`, `unavailable`, `failed`).
   - `PreparedClaim(claim_id, answer_id, source_group_id, task_type, original_text, effective_hypothesis, char_span, source_mode)`
   - `Passage(passage_id, source_id, start, end, field_path, text, retrieval_source, retrieval_scores, lineage)`
   - `Measurement(status, value, attempts, fallback_used, error)`; `value` is `None` unless status is `success` or `recovered`.
@@ -443,3 +443,4 @@ These tasks need people and Colab time that code cannot supply: two independent 
 | 2026-12-23 | Split T2, T8–T12 and T14–T16 (replacement IDs carry an `a`/`b`/`c` suffix); rewired dependencies; added validation-set annotation (T15a); moved the pilot-based sizing run from T13 to T15b. Approved by the user; no task had started. | Material |
 | 2026-12-30 | T1: embed the frozen claim and passage on each observation; retain derived IDs for §7.4 replay and T2a text checks. User selected this contract. | Material |
 | 2026-12-31 | T1/T2a/T2b review: retain per-fact competing spans (schema v2.1), compare outcomes for missing verdicts, pass optional diagnostics through both modes, and clarify passage vs decision reasons. HD-015 remains T8b. | Material |
+| 2026-12-31 | T1 Standards cleanup: split `types.py` into `_validation`, `enums`, `evidence`, `observations`, and `decisions` with `types.py` as a compatibility facade; add `ComparisonConfiguration` and `DiagnosticStatus` enums; remove `FactResult` PascalCase aliases and `ComparisonRecord` forwarding properties; deduplicate evidence-location, config, and finite-float checks. JSON schema `v2.1` unchanged. | Material |

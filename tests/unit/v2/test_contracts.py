@@ -14,7 +14,9 @@ import pytest
 import yaml
 
 from src.v2 import (
+    ComparisonConfiguration,
     ComparisonRecord,
+    DiagnosticStatus,
     ConfigError,
     ControlContributors,
     DiagnosticSignal,
@@ -117,7 +119,7 @@ def make_numeric() -> Numeric:
     )
     result = NumericFactResult(
         fact=fact,
-        result=FactResult.Match,
+        result=FactResult.MATCH,
         rationale="The same headcount is asserted for 2020.",
         passage_span=(14, 32),
         matched_fact=fact,
@@ -221,7 +223,7 @@ def make_coherent_decision(**overrides) -> V2Decision:
         rationale="Passage p1 independently supports the claim.",
         diagnostic_signals=(
             DiagnosticSignal("intrinsic_uncertainty", 0.12),
-            DiagnosticSignal("self_agreement", None, status="unavailable"),
+            DiagnosticSignal("self_agreement", None, status=DiagnosticStatus.UNAVAILABLE),
         ),
         configuration_version="1.0",
         mode=Mode.COHERENT,
@@ -349,9 +351,9 @@ def make_comparison() -> ComparisonRecord:
         changed_control_to_coherent=True,
         reference_judgment=Verdict.SUPPORTED,
         processing_time=(
-            ProcessingTime("v1_baseline", 0.125),
-            ProcessingTime("v2_independent_control", 0.25),
-            ProcessingTime("v2_coherent", 0.03125),
+            ProcessingTime(ComparisonConfiguration.V1_BASELINE, 0.125),
+            ProcessingTime(ComparisonConfiguration.V2_INDEPENDENT_CONTROL, 0.25),
+            ProcessingTime(ComparisonConfiguration.V2_COHERENT, 0.03125),
         ),
         source_group_id="group-7",
     )
@@ -399,6 +401,17 @@ def test_enum_vocabulary_is_exact() -> None:
         "UNRESOLVED",
     ]
     assert [item.value for item in FactResult] == ["Match", "Mismatch", "Unresolved"]
+    assert set(FactResult.__members__) == {"MATCH", "MISMATCH", "UNRESOLVED"}
+    assert [item.value for item in ComparisonConfiguration] == [
+        "v1_baseline",
+        "v2_independent_control",
+        "v2_coherent",
+    ]
+    assert [item.value for item in DiagnosticStatus] == [
+        "available",
+        "unavailable",
+        "failed",
+    ]
     assert [item.value for item in MeasurementStatus] == [
         "success",
         "recovered",
@@ -755,7 +768,7 @@ def test_numeric_state_consistency_and_coverage() -> None:
     with pytest.raises(ValueError):
         Numeric(NumericState.NOT_APPLICABLE, None, (fact,), ())
     with pytest.raises(ValueError):
-        Numeric(NumericState.MATCH, 1.0, (dataclasses.replace(fact, result=FactResult.Unresolved),), ())
+        Numeric(NumericState.MATCH, 1.0, (dataclasses.replace(fact, result=FactResult.UNRESOLVED),), ())
     with pytest.raises(ValueError):
         Numeric(NumericState.PARTIAL_MATCH, 1.0, (fact,), ())
     with pytest.raises(ValueError):
@@ -900,20 +913,20 @@ def test_comparison_record_round_trip_exposes_every_outcome() -> None:
     restored = loads(dumps(record), ComparisonRecord)
 
     assert restored == record
-    assert restored.v1_verdict == "Low Confidence"
-    assert restored.v1_comparison_status is V1Status.DECIDED
-    assert restored.v1_fallback is True
-    assert "NLI detector" in restored.v1_cause
-    assert restored.control_verdict is Verdict.SUPPORTED
-    assert restored.control_status is Status.COMPLETE
-    assert restored.coherent_verdict is Verdict.INSUFFICIENT_EVIDENCE
-    assert restored.coherent_status is Status.COMPLETE
-    assert restored.control_contributors is not None
-    assert restored.control_contributors.split_only is True
-    assert restored.control_reason_codes == (ReasonCode.SPLIT_CONTRIBUTORS,)
-    assert restored.coherent_reason_codes == (ReasonCode.INSUFFICIENT_GROUNDING,)
+    assert restored.v1.verdict == "Low Confidence"
+    assert restored.v1.status is V1Status.DECIDED
+    assert restored.v1.fallback is True
+    assert "NLI detector" in restored.v1.cause
+    assert restored.control_decision.verdict is Verdict.SUPPORTED
+    assert restored.control_decision.status is Status.COMPLETE
+    assert restored.coherent_decision.verdict is Verdict.INSUFFICIENT_EVIDENCE
+    assert restored.coherent_decision.status is Status.COMPLETE
+    assert restored.control_decision.control_contributors is not None
+    assert restored.control_decision.control_contributors.split_only is True
+    assert restored.control_decision.reason_codes == (ReasonCode.SPLIT_CONTRIBUTORS,)
+    assert restored.coherent_decision.reason_codes == (ReasonCode.INSUFFICIENT_GROUNDING,)
     assert restored.reference_judgment is Verdict.SUPPORTED
-    assert restored.processing_time[0].configuration == "v1_baseline"
+    assert restored.processing_time[0].configuration is ComparisonConfiguration.V1_BASELINE
     assert restored.original_evidence[0].field_path == "context[0]"
 
 
@@ -922,10 +935,28 @@ def test_comparison_record_keeps_missing_v1_distinct_from_fallback() -> None:
 
     restored = loads(dumps(record), ComparisonRecord)
 
-    assert restored.v1_verdict is None
-    assert restored.v1_comparison_status is V1Status.NO_DECISION
-    assert restored.v1_fallback is False
-    assert restored.v1_cause == "V1 emitted no aggregated claim decision."
+    assert restored.v1.verdict is None
+    assert restored.v1.status is V1Status.NO_DECISION
+    assert restored.v1.fallback is False
+    assert restored.v1.cause == "V1 emitted no aggregated claim decision."
+
+def test_comparison_record_removes_forwarding_properties() -> None:
+    record = make_comparison()
+    removed = (
+        "v1_verdict",
+        "v1_comparison_status",
+        "v1_fallback",
+        "v1_cause",
+        "control_verdict",
+        "control_status",
+        "control_contributors",
+        "control_reason_codes",
+        "coherent_verdict",
+        "coherent_status",
+        "coherent_reason_codes",
+    )
+    for name in removed:
+        assert not hasattr(record, name), f"forwarding property {name} should be removed"
 
 
 def test_comparison_record_rejects_inconsistent_change_flags_and_claim_ids() -> None:
@@ -950,15 +981,18 @@ def test_comparison_record_rejects_inconsistent_change_flags_and_claim_ids() -> 
 
 def test_comparison_record_rejects_invalid_timing_and_evidence_offsets() -> None:
     with pytest.raises(ValueError):
-        ProcessingTime("v1_baseline", -0.1)
+        ProcessingTime(ComparisonConfiguration.V1_BASELINE, -0.1)
     with pytest.raises(ValueError):
-        ProcessingTime("v1_baseline", math.nan)
+        ProcessingTime(ComparisonConfiguration.V1_BASELINE, math.nan)
     with pytest.raises(ValueError):
         EvidenceReference("p1", "source-1", 10, 5)
     with pytest.raises(ValueError):
         dataclasses.replace(
             make_comparison(),
-            processing_time=(ProcessingTime("v1_baseline", 0.1), ProcessingTime("v1_baseline", 0.2)),
+            processing_time=(
+                ProcessingTime(ComparisonConfiguration.V1_BASELINE, 0.1),
+                ProcessingTime(ComparisonConfiguration.V1_BASELINE, 0.2),
+            ),
         )
 
 
@@ -1075,6 +1109,11 @@ import json
 import sys
 import src.v2
 import src.v2.types
+import src.v2.enums
+import src.v2.evidence
+import src.v2.observations
+import src.v2.decisions
+import src.v2.fusion
 import src.v2.config
 import src.v2.serialization
 
@@ -1280,16 +1319,27 @@ def test_comparison_record_rejects_impossible_decision_pairs(field: str) -> None
         pair_comparison(control, coherent)
 
 
+@pytest.mark.parametrize("bad_config", ["v1_baseline", "other", ""])
+def test_processing_time_rejects_raw_or_unknown_configuration(bad_config: str) -> None:
+    with pytest.raises(ValueError, match="ComparisonConfiguration"):
+        ProcessingTime(bad_config, 0.1)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_status", ["available", "unavailable", "unknown", ""])
+def test_diagnostic_signal_rejects_raw_or_unknown_status(bad_status: str) -> None:
+    with pytest.raises(ValueError, match="DiagnosticStatus"):
+        DiagnosticSignal("intrinsic_uncertainty", None, status=bad_status)  # type: ignore[arg-type]
+
+
 @pytest.mark.parametrize(
-    "names",
+    "configs",
     [
         (),
-        ("v1_baseline", "v2_coherent"),
-        ("v1_baseline", "v2_independent_control", "v2_coherent", "other"),
+        (ComparisonConfiguration.V1_BASELINE, ComparisonConfiguration.V2_COHERENT),
     ],
 )
-def test_comparison_record_requires_timing_for_each_configuration(names) -> None:
-    timings = tuple(ProcessingTime(name, 0.1) for name in names)
+def test_comparison_record_requires_timing_for_each_configuration(configs) -> None:
+    timings = tuple(ProcessingTime(cfg, 0.1) for cfg in configs)
 
     with pytest.raises(ValueError, match="processing_time must"):
         dataclasses.replace(make_comparison(), processing_time=timings)
@@ -1501,8 +1551,8 @@ def test_comparison_missing_v1_and_incomplete_v2_count_as_changed_outcomes() -> 
     assert restored.v1.status is V1Status.NO_DECISION
     assert restored.v1.verdict is None
     assert restored.v1.cause == "V1 emitted no aggregated claim decision."
-    assert restored.control_status is Status.INCOMPLETE
-    assert restored.coherent_status is Status.INCOMPLETE
+    assert restored.control_decision.status is Status.INCOMPLETE
+    assert restored.coherent_decision.status is Status.INCOMPLETE
     assert restored.changed_v1_to_coherent is True
     assert restored.changed_control_to_coherent is False
     with pytest.raises(ValueError, match="changed_v1_to_coherent"):

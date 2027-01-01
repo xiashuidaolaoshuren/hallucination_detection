@@ -124,22 +124,13 @@ def load_v2_config(path: str | Path = "config.yaml") -> V2Config:
     rule_versions = _mapping(section["rule_versions"], "verification_v2.rule_versions")
 
     return V2Config(
-        version=_nonempty(section["version"], "verification_v2.version"),
-        entailment_threshold=_unit(
-            thresholds["entailment"], "verification_v2.thresholds.entailment"
-        ),
-        contradiction_threshold=_unit(
-            thresholds["contradiction"],
-            "verification_v2.thresholds.contradiction",
-        ),
-        grounding_threshold=_unit(
-            thresholds["grounding"], "verification_v2.thresholds.grounding"
-        ),
-        neutrality_ceiling=_unit(
-            thresholds["neutral"], "verification_v2.thresholds.neutral"
-        ),
-        entity_weight=_unit(weights["entity"], "verification_v2.weights.entity"),
-        numeric_weight=_unit(weights["numeric"], "verification_v2.weights.numeric"),
-        lexical_weight=_unit(weights["lexical"], "verification_v2.weights.lexical"),
+        version=section["version"],
+        entailment_threshold=thresholds["entailment"],
+        contradiction_threshold=thresholds["contradiction"],
+        grounding_threshold=thresholds["grounding"],
+        neutrality_ceiling=thresholds["neutral"],
+        entity_weight=weights["entity"],
+        numeric_weight=weights["numeric"],
+        lexical_weight=weights["lexical"],
         rule_versions=rule_versions,
     )

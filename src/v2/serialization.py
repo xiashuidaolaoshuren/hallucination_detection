@@ -13,6 +13,7 @@ from dataclasses import fields, is_dataclass
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 import json
+import math
 from types import UnionType
 from typing import Any, TypeVar, Union, get_args, get_origin, get_type_hints
 
@@ -21,7 +22,7 @@ def _encode(value: Any) -> Any:
     if value is None or isinstance(value, (str, bool, int)):
         return value
     if isinstance(value, float):
-        if value != value or value in (float("inf"), float("-inf")):
+        if not math.isfinite(value):
             raise ValueError("cannot serialize a non-finite float")
         return value
     if isinstance(value, Decimal):
@@ -153,7 +154,7 @@ def _decode(value: Any, annotation: Any, typevars: dict[TypeVar, Any], path: str
     if annotation is float:
         if type(value) is not float:
             raise ValueError(f"{path}: expected a floating-point number")
-        if value != value or value in (float("inf"), float("-inf")):
+        if not math.isfinite(value):
             raise ValueError(f"{path}: non-finite float is not allowed")
         return value
     if annotation is Decimal:

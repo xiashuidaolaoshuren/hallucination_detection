@@ -6,9 +6,11 @@ imports by later tasks.
 """
 
 from .types import (
+    ComparisonConfiguration,
     ComparisonRecord,
     ControlContributors,
     DiagnosticSignal,
+    DiagnosticStatus,
     EvidenceReference,
     FactResult,
     FeatureState,
@@ -48,10 +50,12 @@ from .config import ConfigError, V2Config, load_v2_config
 from .serialization import dumps, loads
 
 __all__ = [
+    "ComparisonConfiguration",
     "ComparisonRecord",
     "ConfigError",
     "ControlContributors",
     "DiagnosticSignal",
+    "DiagnosticStatus",
     "EvidenceReference",
     "FactResult",
     "FeatureState",
