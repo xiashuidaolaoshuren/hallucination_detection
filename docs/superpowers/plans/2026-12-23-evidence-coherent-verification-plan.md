@@ -46,7 +46,7 @@ All new paths are provisional.
 
 | Task | Path | Create/modify | Responsibility |
 |---|---|---|---|
-| T1 | `src/v2/{__init__,types,config,serialization}.py` | create | Shared contracts, config loader, JSON round-trip |
+| T1 | `src/v2/{__init__,types,_validation,enums,evidence,observations,decisions,config,serialization}.py` | create | Shared contracts (focused modules + `types.py` facade), config loader, JSON round-trip |
 | T1 | `config.yaml`, `pytest.ini`, `.gitignore` | modify | `verification_v2` section, `hd` marker, `!tests/fixtures/v2/*.json` |
 | T2a, T2b | `src/v2/fusion.py` | create | T2a: pool, votes, verdicts, reasons; T2b: independent control |
 | T3 | `src/v2/numeric_compare.py` | create | Fact comparison, units, coverage, precedence |
@@ -82,16 +82,18 @@ All new paths are provisional.
 
 #### T1 — Shared contracts and configuration
 
-- [ ] **Do:** Define the types every later task exchanges, the V2 config loader and lossless JSON serialization.
+- [x] **Do:** Define the types every later task exchanges, the V2 config loader and lossless JSON serialization.
 - **Consumes:** §§7, 10.1–10.2, 13.1, 15.3.
 - **Produces:**
-  - Enums: `Verdict` (`Supported`, `Contradicted`, `Insufficient Evidence`, `Conflicting Evidence`), `Status` (`Complete`, `Incomplete`), `NumericState` (§9.3, five values), `FactResult` (`Match`, `Mismatch`, `Unresolved`), `MeasurementStatus` (`success`, `recovered`, `unavailable`, `failed`), `ReasonCode` (all 16 in §13.1), `Mode` (`coherent`, `independent_control`).
+  - Enums: `Verdict` (`Supported`, `Contradicted`, `Insufficient Evidence`, `Conflicting Evidence`), `Status` (`Complete`, `Incomplete`), `NumericState` (§9.3, five values), `FactResult` (`Match`, `Mismatch`, `Unresolved`), `MeasurementStatus` (`success`, `recovered`, `unavailable`, `failed`), `ReasonCode` (all 16 in §13.1), `Mode` (`coherent`, `independent_control`), `ComparisonConfiguration` (`v1_baseline`, `v2_independent_control`, `v2_coherent`), `DiagnosticStatus` (`available`, `unavailable`, `failed`).
   - `PreparedClaim(claim_id, answer_id, source_group_id, task_type, original_text, effective_hypothesis, char_span, source_mode)`
   - `Passage(passage_id, source_id, start, end, field_path, text, retrieval_source, retrieval_scores, lineage)`
   - `Measurement(status, value, attempts, fallback_used, error)`; `value` is `None` unless status is `success` or `recovered`.
-  - `PassageObservation(claim_id, passage_id, nli_forward, nli_reverse, grounding, identity, numeric, incompatibility)`, each a `Measurement` of `NliScores`, `Grounding(score: float | None, entity, numeric, lexical)`, `Identity(all_resolved, bindings)`, `Numeric(state, coverage, facts, reason_codes)` or `Incompatibility(proven, refuted_role, claim_spans, passage_spans, reason)`.
+  - `PassageObservation(claim: PreparedClaim, passage: Passage, nli_forward, nli_reverse, grounding, identity, numeric, incompatibility)`, each a `Measurement` of `NliScores`, `Grounding(score: float | None, entity, numeric, lexical)`, `Identity(all_resolved, bindings)`, `Numeric(state, coverage, facts, reason_codes)` or `Incompatibility(proven, refuted_role, claim_spans, passage_spans, reason)`. Read-only `claim_id` and `passage_id` properties derive from the embedded records.
   - `NumericFact(subject, relation, quantity, unit, qualifiers, span, replaces)`, with `quantity` an interval that records open or closed ends and vagueness.
-  - `V2Decision` with every §7.5 field, and `ComparisonRecord` with every §15.3 field.
+  - `NumericFactResult` retains independent competing value spans (`competing_spans: tuple[Span, ...]`, schema `v2.1`) for an `UNRESOLVED` fact with `COMPETING_VALUES`: at least two distinct valid spans, no selected winner. An explicit same-passage correction uses `NumericFact.replaces`, not `competing_spans`. `loads` rejects stale numeric JSON missing the field. T3 and T5 populate it; T2a carries aggregate codes only when backed by a fact.
+  - `ComparisonRecord` with every §15.3 field. Its two changed-decision flags compare outcomes as booleans: actual verdict labels when both sides have one; otherwise status, so V1 `NO_DECISION` vs V2 `Incomplete` is changed, two incomplete V2 results are unchanged, and one missing verdict is changed. Neither flag implies improvement.
+  - `V2Decision` with every §7.5 field.
   - `load_v2_config(path="config.yaml") -> V2Config`, carrying a `version` string.
 - **Acceptance:** Round-trip preserves floats exactly and keeps `None` distinct from `0`. A missing or out-of-range config value raises. Importing `src.v2` leaves `torch` out of `sys.modules`.
 - **Blocked by:** —
@@ -101,9 +103,11 @@ All new paths are provisional.
 
 #### T2a — `V2 Coherent` passage rules and claim fusion
 
-- [ ] **Do:** Implement the support pool, both tests, contradiction votes, the decision matrix, ranking, reason codes and rationales.
+- [x] **Do:** Implement the support pool, both tests, contradiction votes, the decision matrix, ranking, reason codes and rationales.
 - **Consumes:** T1 types.
-- **Produces:** `decide(claim: PreparedClaim, observations: list[PassageObservation], config: V2Config, mode: Mode) -> V2Decision`, supporting `coherent`; `independent_control` raises `NotImplementedError` until T2b.
+- **Produces:** `decide(claim: PreparedClaim, observations: list[PassageObservation], config: V2Config, mode: Mode, *, diagnostic_signals: tuple[DiagnosticSignal, ...] = ()) -> V2Decision`, supporting `coherent`; `independent_control` raises `NotImplementedError` until T2b.
+  - Optional diagnostics (§5.3) are claim-level inputs recorded unchanged on complete and incomplete decisions; they never enter the support pool or alter votes.
+  - Passage reasons record every applicable per-passage exclusion and numeric fact code without duplicates on that passage's ID; decision codes merge the verdict's base codes with numeric explanations from independent contributors only. Suppress generic weak-support diagnostics for a passage that casts a qualifying contradiction vote; unrelated reasons stay local.
 - **Acceptance:**
   - §§5.3–5.4, 10–12, 13, 18.1–18.2.
   - Contradiction votes use all candidates, not only the pool, and never depend on a retrieval score.
@@ -119,9 +123,9 @@ All new paths are provisional.
 
 #### T2b — `V2 Independent Control`
 
-- [ ] **Do:** Add the control support rule, record its contributors separately and mark split-only support.
+- [x] **Do:** Add the control support rule, record its contributors separately and mark split-only support.
 - **Consumes:** T2a `decide` and its shared pool, votes and failure handling.
-- **Produces:** `decide(..., mode=Mode.independent_control)`, filling the §7.5 control-contributor fields.
+- **Produces:** `decide(..., mode=Mode.independent_control)`, filling the §7.5 control-contributor fields. Split-only support propagates the selected contributors' numeric explanations to the decision without promoting either contributor to independent support or leaking reasons from nonessential candidates.
 - **Acceptance:**
   - §15.2. The control differs from Coherent only in support qualification.
   - It never emits `DIRECT_SUPPORT` for split support and never lists a contributor as supporting.
@@ -437,3 +441,6 @@ These tasks need people and Colab time that code cannot supply: two independent 
 |------|--------|------|
 | 2026-12-23 | Initial plan | — |
 | 2026-12-23 | Split T2, T8–T12 and T14–T16 (replacement IDs carry an `a`/`b`/`c` suffix); rewired dependencies; added validation-set annotation (T15a); moved the pilot-based sizing run from T13 to T15b. Approved by the user; no task had started. | Material |
+| 2026-12-30 | T1: embed the frozen claim and passage on each observation; retain derived IDs for §7.4 replay and T2a text checks. User selected this contract. | Material |
+| 2026-12-31 | T1/T2a/T2b review: retain per-fact competing spans (schema v2.1), compare outcomes for missing verdicts, pass optional diagnostics through both modes, and clarify passage vs decision reasons. HD-015 remains T8b. | Material |
+| 2026-12-31 | T1 Standards cleanup: split `types.py` into `_validation`, `enums`, `evidence`, `observations`, and `decisions` with `types.py` as a compatibility facade; add `ComparisonConfiguration` and `DiagnosticStatus` enums; remove `FactResult` PascalCase aliases and `ComparisonRecord` forwarding properties; deduplicate evidence-location, config, and finite-float checks. JSON schema `v2.1` unchanged. | Material |
