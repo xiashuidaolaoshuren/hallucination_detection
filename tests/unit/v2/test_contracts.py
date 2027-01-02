@@ -370,6 +370,7 @@ def write_config(tmp_path: Path, mutate) -> Path:
                 "neutral": 0.25,
             },
             "weights": {"entity": 0.40, "numeric": 0.30, "lexical": 0.30},
+            "lexical_min_token_length": 2,
             "rule_versions": {
                 "schema": "v2.0",
                 "identity": "v1",
@@ -1032,6 +1033,7 @@ def test_config_loads_root_v2_section_with_exact_initial_values() -> None:
     assert config.entity_weight == 0.40
     assert config.numeric_weight == 0.30
     assert config.lexical_weight == 0.30
+    assert config.lexical_min_token_length == 2
     assert set(config.rule_versions) >= {
         "schema",
         "identity",
@@ -1067,6 +1069,12 @@ def test_config_loader_defaults_to_root_config(monkeypatch: pytest.MonkeyPatch) 
             {"entity": 0, "numeric": 0, "lexical": 0}
         ),
         lambda d: d["verification_v2"]["weights"].__setitem__("entity", math.inf),
+        lambda d: d["verification_v2"].pop("lexical_min_token_length"),
+        lambda d: d["verification_v2"].__setitem__("lexical_min_token_length", 0),
+        lambda d: d["verification_v2"].__setitem__("lexical_min_token_length", -1),
+        lambda d: d["verification_v2"].__setitem__("lexical_min_token_length", True),
+        lambda d: d["verification_v2"].__setitem__("lexical_min_token_length", 2.0),
+        lambda d: d["verification_v2"].__setitem__("lexical_min_token_length", "2"),
     ],
 )
 def test_config_loader_rejects_missing_or_invalid_values(tmp_path: Path, mutate) -> None:
@@ -1099,8 +1107,11 @@ def test_config_direct_construction_is_validated_and_frozen() -> None:
             0.0,
             0.0,
             0.0,
+            2,
             {"schema": "v2.0"},
         )
+    with pytest.raises(ConfigError, match="lexical_min_token_length"):
+        dataclasses.replace(config, lexical_min_token_length=0)
 
 
 def test_t1_modules_import_and_load_config_without_model_dependencies() -> None:

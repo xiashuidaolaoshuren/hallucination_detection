@@ -727,6 +727,7 @@ verification_v2:
     entity: 0.40
     numeric: 0.30
     lexical: 0.30
+  lexical_min_token_length: 2
   rule_versions:
     schema: "v2.1"
     identity: "v1"

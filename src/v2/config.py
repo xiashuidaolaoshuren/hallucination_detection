@@ -20,7 +20,9 @@ REQUIRED_RULE_VERSIONS = (
     "incompatibility",
 )
 
-_SECTION_KEYS = frozenset({"version", "thresholds", "weights", "rule_versions"})
+_SECTION_KEYS = frozenset(
+    {"version", "thresholds", "weights", "lexical_min_token_length", "rule_versions"}
+)
 _THRESHOLD_KEYS = frozenset({"entailment", "contradiction", "grounding", "neutral"})
 _WEIGHT_KEYS = frozenset({"entity", "numeric", "lexical"})
 
@@ -71,6 +73,7 @@ class V2Config:
     entity_weight: float
     numeric_weight: float
     lexical_weight: float
+    lexical_min_token_length: int
     rule_versions: Mapping[str, str]
 
     def __post_init__(self) -> None:
@@ -88,6 +91,10 @@ class V2Config:
             object.__setattr__(self, field, _unit(getattr(self, field), field))
         if self.entity_weight + self.numeric_weight + self.lexical_weight == 0.0:
             raise ConfigError("verification_v2.weights cannot all be zero")
+        if type(self.lexical_min_token_length) is not int or self.lexical_min_token_length < 1:
+            raise ConfigError(
+                "verification_v2.lexical_min_token_length must be a positive integer"
+            )
 
         versions = _mapping(self.rule_versions, "verification_v2.rule_versions")
         normalized: dict[str, str] = {}
@@ -132,5 +139,6 @@ def load_v2_config(path: str | Path = "config.yaml") -> V2Config:
         entity_weight=weights["entity"],
         numeric_weight=weights["numeric"],
         lexical_weight=weights["lexical"],
+        lexical_min_token_length=section["lexical_min_token_length"],
         rule_versions=rule_versions,
     )
