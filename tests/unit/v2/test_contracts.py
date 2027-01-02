@@ -378,6 +378,13 @@ def write_config(tmp_path: Path, mutate) -> Path:
                 "numeric_comparison": "v1",
                 "incompatibility": "v1",
             },
+            "nli": {
+                "sum_tolerance": 0.0001,
+                "batch_size": 32,
+                "pair_retries": 1,
+                "max_length": 512,
+                "reverse": True,
+            },
         }
     }
     mutate(data)
@@ -1034,6 +1041,11 @@ def test_config_loads_root_v2_section_with_exact_initial_values() -> None:
     assert config.numeric_weight == 0.30
     assert config.lexical_weight == 0.30
     assert config.lexical_min_token_length == 2
+    assert config.nli_sum_tolerance == 0.0001
+    assert config.nli_batch_size == 32
+    assert config.nli_pair_retries == 1
+    assert config.nli_max_length == 512
+    assert config.nli_reverse is True
     assert set(config.rule_versions) >= {
         "schema",
         "identity",
@@ -1075,6 +1087,38 @@ def test_config_loader_defaults_to_root_config(monkeypatch: pytest.MonkeyPatch) 
         lambda d: d["verification_v2"].__setitem__("lexical_min_token_length", True),
         lambda d: d["verification_v2"].__setitem__("lexical_min_token_length", 2.0),
         lambda d: d["verification_v2"].__setitem__("lexical_min_token_length", "2"),
+        lambda d: d["verification_v2"].pop("nli"),
+        lambda d: d["verification_v2"].__setitem__("nli", None),
+        lambda d: d["verification_v2"]["nli"].pop("sum_tolerance"),
+        lambda d: d["verification_v2"]["nli"].pop("batch_size"),
+        lambda d: d["verification_v2"]["nli"].pop("pair_retries"),
+        lambda d: d["verification_v2"]["nli"].pop("max_length"),
+        lambda d: d["verification_v2"]["nli"].pop("reverse"),
+        lambda d: d["verification_v2"]["nli"].__setitem__("extra", 1),
+        lambda d: d["verification_v2"]["nli"].__setitem__("sum_tolerance", 0.0),
+        lambda d: d["verification_v2"]["nli"].__setitem__("sum_tolerance", -0.01),
+        lambda d: d["verification_v2"]["nli"].__setitem__("sum_tolerance", 1.0),
+        lambda d: d["verification_v2"]["nli"].__setitem__("sum_tolerance", math.nan),
+        lambda d: d["verification_v2"]["nli"].__setitem__("sum_tolerance", math.inf),
+        lambda d: d["verification_v2"]["nli"].__setitem__("sum_tolerance", True),
+        lambda d: d["verification_v2"]["nli"].__setitem__("sum_tolerance", "0.0001"),
+        lambda d: d["verification_v2"]["nli"].__setitem__("batch_size", 0),
+        lambda d: d["verification_v2"]["nli"].__setitem__("batch_size", -1),
+        lambda d: d["verification_v2"]["nli"].__setitem__("batch_size", True),
+        lambda d: d["verification_v2"]["nli"].__setitem__("batch_size", 32.0),
+        lambda d: d["verification_v2"]["nli"].__setitem__("batch_size", "32"),
+        lambda d: d["verification_v2"]["nli"].__setitem__("pair_retries", -1),
+        lambda d: d["verification_v2"]["nli"].__setitem__("pair_retries", True),
+        lambda d: d["verification_v2"]["nli"].__setitem__("pair_retries", 1.0),
+        lambda d: d["verification_v2"]["nli"].__setitem__("pair_retries", "1"),
+        lambda d: d["verification_v2"]["nli"].__setitem__("max_length", 0),
+        lambda d: d["verification_v2"]["nli"].__setitem__("max_length", 513),
+        lambda d: d["verification_v2"]["nli"].__setitem__("max_length", True),
+        lambda d: d["verification_v2"]["nli"].__setitem__("max_length", 512.0),
+        lambda d: d["verification_v2"]["nli"].__setitem__("max_length", "512"),
+        lambda d: d["verification_v2"]["nli"].__setitem__("reverse", 1),
+        lambda d: d["verification_v2"]["nli"].__setitem__("reverse", "true"),
+        lambda d: d["verification_v2"]["nli"].__setitem__("reverse", None),
     ],
 )
 def test_config_loader_rejects_missing_or_invalid_values(tmp_path: Path, mutate) -> None:
@@ -1109,9 +1153,40 @@ def test_config_direct_construction_is_validated_and_frozen() -> None:
             0.0,
             2,
             {"schema": "v2.0"},
+            0.0001,
+            32,
+            1,
+            512,
+            True,
         )
     with pytest.raises(ConfigError, match="lexical_min_token_length"):
         dataclasses.replace(config, lexical_min_token_length=0)
+    with pytest.raises(ConfigError, match="nli_sum_tolerance"):
+        dataclasses.replace(config, nli_sum_tolerance=0.0)
+    with pytest.raises(ConfigError, match="nli_batch_size"):
+        dataclasses.replace(config, nli_batch_size=0)
+    with pytest.raises(ConfigError, match="nli_pair_retries"):
+        dataclasses.replace(config, nli_pair_retries=-1)
+    with pytest.raises(ConfigError, match="nli_max_length"):
+        dataclasses.replace(config, nli_max_length=513)
+    with pytest.raises(ConfigError, match="nli_reverse"):
+        dataclasses.replace(config, nli_reverse=1)  # type: ignore[arg-type]
+
+
+def test_config_loader_accepts_zero_pair_retries_and_disabled_reverse(
+    tmp_path: Path,
+) -> None:
+    path = write_config(
+        tmp_path,
+        lambda d: d["verification_v2"]["nli"].update(
+            {"pair_retries": 0, "reverse": False, "max_length": 256, "batch_size": 1}
+        ),
+    )
+    config = load_v2_config(path)
+    assert config.nli_pair_retries == 0
+    assert config.nli_reverse is False
+    assert config.nli_max_length == 256
+    assert config.nli_batch_size == 1
 
 
 def test_t1_modules_import_and_load_config_without_model_dependencies() -> None:

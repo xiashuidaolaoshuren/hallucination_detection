@@ -734,3 +734,9 @@ verification_v2:
     numeric_extraction: "v1"
     numeric_comparison: "v1"
     incompatibility: "v1"
+  nli:
+    sum_tolerance: 0.0001
+    batch_size: 32
+    pair_retries: 1
+    max_length: 512
+    reverse: true
