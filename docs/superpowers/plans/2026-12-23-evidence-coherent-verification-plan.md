@@ -176,7 +176,7 @@ All new paths are provisional.
 
 #### T6 — Aligned refutation
 
-- [ ] **Do:** Decide whether a passage is demonstrably incompatible with a necessary part of the claim, independently of NLI scores.
+- [x] **Do:** Decide whether a passage is demonstrably incompatible with a necessary part of the claim, independently of NLI scores.
 - **Consumes:** T4 roles, T5 facts, T3 comparison.
 - **Produces:** `find_incompatibility(claim_text, passage_text, parse, numeric, config) -> Incompatibility`
 - **Acceptance:** §10.4: direct denial, mutually exclusive alternative, or incompatible quantity for the same fact, aligned on event and scope. Unclear alignment returns `proven=False`. A numeric mismatch alone never yields a contradiction verdict without qualifying NLI. HD-043, 044 and the four Ada Lin rows.
