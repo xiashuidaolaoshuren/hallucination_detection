@@ -142,7 +142,7 @@ All new paths are provisional.
 
 #### T3 — Numeric comparison over bound facts
 
-- [ ] **Do:** Compare claim facts with passage facts: alignment, directional interval logic, exact unit conversion, competing values, local replacement, coverage and overall state.
+- [x] **Do:** Compare claim facts with passage facts: alignment, directional interval logic, exact unit conversion, competing values, local replacement, coverage and overall state.
 - **Consumes:** `NumericFact`.
 - **Produces:** `compare_facts(claim_facts, passage_facts, config) -> Numeric`
 - **Acceptance:** §§9.3–9.7, with a small versioned conversion list including 1 international mile = 1.609344 km. Unaligned, vague or unknown-unit cases are `Unresolved`. HD-030–034, 045, and the comparison rows of §9.8.
