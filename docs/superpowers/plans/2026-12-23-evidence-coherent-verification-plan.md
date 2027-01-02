@@ -50,7 +50,7 @@ All new paths are provisional.
 | T1 | `config.yaml`, `pytest.ini`, `.gitignore` | modify | `verification_v2` section, `hd` marker, `!tests/fixtures/v2/*.json` |
 | T2a, T2b | `src/v2/fusion.py` | create | T2a: pool, votes, verdicts, reasons; T2b: independent control |
 | T3 | `src/v2/numeric_compare.py` | create | Fact comparison, units, coverage, precedence |
-| T4 | `src/v2/{parsing,identity,grounding}.py` | create | Role binding, identity resolution, grounding |
+| T4 | `src/v2/{parsing,identity,grounding}.py`, `src/v2/config.py`, `config.yaml` (`verification_v2` only) | create / modify | Role binding, identity resolution, grounding; expose `verification_v2.lexical_min_token_length` |
 | T5 | `src/v2/numeric_extract.py` | create | Parse-based fact extraction and binding |
 | T6 | `src/v2/incompatibility.py` | create | Aligned refutation |
 | T7 | `src/v2/{observe,nli,cache}.py` | create | Measurement boundary, strict NLI, reuse rules |
@@ -155,7 +155,7 @@ All new paths are provisional.
 
 - [ ] **Do:** Bind every asserted participant role in a claim, resolve each against one passage, and compute applicable-feature grounding.
 - **Consumes:** T1 types; the V1 lexical-overlap algorithm.
-- **Produces:** `resolve_identity(claim_text, passage_text, nlp, config) -> Identity`; `compute_grounding(claim_text, passage_text, identity, numeric, config) -> Grounding`; a clause and role parse helper that T5 and T6 reuse.
+- **Produces:** `resolve_identity(claim_text, passage_text, nlp, config) -> Identity`; `compute_grounding(claim_text, passage_text, identity, numeric, config) -> Grounding`; a clause and role parse helper that T5 and T6 reuse; required `verification_v2.lexical_min_token_length` (initially `2`, positive non-bool int) in `config.yaml` and `V2Config`.
 - **Acceptance:** §§8.2–8.4. Only original claim text is bound. Aliases are established only by unambiguous links inside the passage. No applicable features gives `score=None`; no overlap between usable tokens gives measured `0.0`. Parser exceptions propagate to the caller. HD-006, 039–041, 050, and every row of the §8.3 table.
 - **Compatibility:** Lexical overlap equals V1's value on a shared set of pairs (parity test, skipped without the full environment).
 - **Blocked by:** T1
@@ -444,3 +444,4 @@ These tasks need people and Colab time that code cannot supply: two independent 
 | 2026-12-30 | T1: embed the frozen claim and passage on each observation; retain derived IDs for §7.4 replay and T2a text checks. User selected this contract. | Material |
 | 2026-12-31 | T1/T2a/T2b review: retain per-fact competing spans (schema v2.1), compare outcomes for missing verdicts, pass optional diagnostics through both modes, and clarify passage vs decision reasons. HD-015 remains T8b. | Material |
 | 2026-12-31 | T1 Standards cleanup: split `types.py` into `_validation`, `enums`, `evidence`, `observations`, and `decisions` with `types.py` as a compatibility facade; add `ComparisonConfiguration` and `DiagnosticStatus` enums; remove `FactResult` PascalCase aliases and `ComparisonRecord` forwarding properties; deduplicate evidence-location, config, and finite-float checks. JSON schema `v2.1` unchanged. | Material |
+| 2027-01-02 | T1/T4: expose and validate V2 lexical minimum token length (`verification_v2.lexical_min_token_length`, initially `2` for V1 parity); keep V1 unchanged. | Material |
