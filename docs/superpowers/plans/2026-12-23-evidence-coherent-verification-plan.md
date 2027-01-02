@@ -187,7 +187,7 @@ All new paths are provisional.
 
 #### T7 — Observation assembly, strict NLI and reuse
 
-- [ ] **Do:** Run all measurements per claim–passage pair, record attempts and failures at the boundary, validate NLI distributions, and cache raw scores with compatibility keys.
+- [x] **Do:** Run all measurements per claim–passage pair, record attempts and failures at the boundary, validate NLI distributions, and cache raw scores with compatibility keys.
 - **Consumes:** T1, T2b, T3–T6 functions.
 - **Produces:**
   - `NliScorer` protocol: `score(premises: list[str], hypotheses: list[str]) -> list[NliScores]`, raising on failure, with immutable `NliCompatibility` metadata for cache reuse.
