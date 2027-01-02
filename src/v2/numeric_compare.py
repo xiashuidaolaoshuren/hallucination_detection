@@ -7,7 +7,7 @@ for directional interval comparisons and allowlisted unit conversions.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, localcontext
 
 from ._validation import Span
@@ -26,6 +26,7 @@ class _UnitSpec:
     dimension: str
     canonical: str | None
     to_base: Decimal
+    known: bool = True
 
 
 def _unit_entry(dimension: str, canonical: str, factor: str) -> _UnitSpec:
@@ -112,7 +113,7 @@ def _resolve_unit(unit: str | None) -> _UnitSpec:
         spec = _UNIT_ALLOWLIST.get(key.rstrip("."))
     if spec is not None:
         return spec
-    return _UnitSpec(dimension=f"unknown:{key}", canonical=key, to_base=Decimal("1"))
+    return _UnitSpec(dimension=f"unknown:{key}", canonical=key, to_base=Decimal("1"), known=False)
 
 
 def _scale_decimal(value: Decimal, factor: Decimal) -> Decimal:
@@ -271,7 +272,11 @@ def _resolve_active_passage_facts(
 
     # Allow consistent refinement when one non-vague interval entails every other.
     specs = [_resolve_unit(f.unit) for f in unique]
-    if len({s.dimension for s in specs}) == 1 and not any(f.quantity.vague for f in unique):
+    if (
+        all(s.known for s in specs)
+        and len({s.dimension for s in specs}) == 1
+        and not any(f.quantity.vague for f in unique)
+    ):
         converted = [_convert_interval(f.quantity, s.to_base) for f, s in zip(unique, specs)]
         for idx, candidate in enumerate(converted):
             if all(_is_subset(candidate, other) for j, other in enumerate(converted) if j != idx):
@@ -285,6 +290,41 @@ def _resolve_active_passage_facts(
 
 def _format_spans(spans: Sequence[Span]) -> str:
     return ", ".join(f"[{start}, {end})" for start, end in spans)
+
+
+def _mismatch_reasons(claim_fact: NumericFact, passage_fact: NumericFact) -> tuple[str, ...]:
+    """Name every alignment requirement a non-aligned passage candidate fails (§9.2)."""
+    reasons: list[str] = []
+    for label, claimed, offered in (
+        ("subject", claim_fact.subject, passage_fact.subject),
+        ("relationship", claim_fact.relation, passage_fact.relation),
+    ):
+        if offered is None:
+            reasons.append(f"unbound {label}")
+        elif claimed is None:
+            reasons.append(f"claim {label} is unbound")
+        elif _normalize_text(claimed) != _normalize_text(offered):
+            reasons.append(f"{label} differs")
+    claim_qualifiers, passage_qualifiers = (
+        frozenset((_normalize_text(q.kind), _normalize_text(q.value)) for q in f.qualifiers)
+        for f in (claim_fact, passage_fact)
+    )
+    if claim_qualifiers != passage_qualifiers:
+        reasons.append("qualifiers differ")
+    return tuple(reasons)
+
+
+def _rejected_note(claim_fact: NumericFact, passage_facts: Sequence[NumericFact]) -> str:
+    claim_key = _alignment_key(claim_fact)
+    rejected = sorted(
+        (f.span, ", ".join(_mismatch_reasons(claim_fact, f)))
+        for f in passage_facts
+        if claim_key is None or _alignment_key(f) != claim_key
+    )
+    if not rejected:
+        return ""
+    entries = "; ".join(f"{_format_spans((span,))} ({reasons})" for span, reasons in rejected)
+    return f" Rejected passage candidates: {entries}."
 
 
 def _compare_one_fact(
@@ -352,7 +392,7 @@ def _compare_one_fact(
 
     claim_spec = _resolve_unit(claim_fact.unit)
     pass_spec = _resolve_unit(winner.unit)
-    if claim_spec.dimension != pass_spec.dimension:
+    if not claim_spec.known or not pass_spec.known or claim_spec.dimension != pass_spec.dimension:
         codes = [ReasonCode.NUMERIC_UNRESOLVED]
         if replaced:
             codes.append(ReasonCode.LOCAL_REPLACEMENT)
@@ -429,9 +469,13 @@ def compare_facts(
         if ak is not None:
             aligned_by_key.setdefault(ak, []).append(fact)
 
-    results = tuple(
-        _compare_one_fact(claim_fact, aligned_by_key, rule_id)
+    compared = (
+        (claim_fact, _compare_one_fact(claim_fact, aligned_by_key, rule_id))
         for claim_fact in deduped_claim
+    )
+    results = tuple(
+        replace(result, rationale=result.rationale + _rejected_note(claim_fact, validated_passage))
+        for claim_fact, result in compared
     )
 
     total = len(results)

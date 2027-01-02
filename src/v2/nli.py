@@ -233,6 +233,15 @@ class NliCompatibility:
     def label_index(self) -> dict[str, int]:
         return dict(self.label_mapping)
 
+    def matches_config(self, config: V2Config) -> bool:
+        """True when scores recorded under this metadata satisfy the active NLI settings."""
+        return (
+            self.sum_tolerance == config.nli_sum_tolerance
+            and self.batch_size == config.nli_batch_size
+            and self.pair_retries == config.nli_pair_retries
+            and self.max_length == config.nli_max_length
+        )
+
 
 @runtime_checkable
 class NliScorer(Protocol):

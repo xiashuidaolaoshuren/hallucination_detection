@@ -2,14 +2,41 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 
 from .config import V2Config
+from .numeric_extract import _EMPLOYMENT_GENERIC_NOUNS, _SUBGROUP_CANONICAL
 from .observations import Identity, IdentityBinding
-from .parsing import AliasLink, Clause, ParsedText, Role, parse_text, passage_aliases
+from .parsing import (
+    AliasLink,
+    Clause,
+    ParsedText,
+    Role,
+    parse_text,
+    passage_aliases,
+    passage_ambiguous_names,
+)
 
 
 PRONOUN_ROLE_PREFIX = "pronoun:"
+
+# Bounded relation equivalents shared with numeric relation binding (§§8.4, 9.2).
+_FOUNDING_LEMMAS = frozenset({"found", "establish", "incorporate"})
+_POSSESSION_LEMMAS = frozenset({"have", "retain", "maintain", "keep"})
+_EMPLOYMENT_NOUNS = _EMPLOYMENT_GENERIC_NOUNS | _SUBGROUP_CANONICAL.keys()
+
+
+def _clause_relation_key(clause: Clause) -> str:
+    """The relation a clause asserts, folding only the listed equivalents."""
+
+    patients = [role for role in clause.roles if role.slot == "patient"]
+    if clause.lemma in _FOUNDING_LEMMAS and all(role.kind != "common" for role in patients):
+        return "found"
+    if clause.lemma in _POSSESSION_LEMMAS and any(
+        role.kind == "common" and role.key in _EMPLOYMENT_NOUNS for role in patients
+    ):
+        return "employ"
+    return clause.lemma
 
 
 def role_label(clause: Clause, role: Role) -> str:
@@ -22,11 +49,17 @@ def role_label(clause: Clause, role: Role) -> str:
 
 
 def match_role(
-    claim_role: Role, passage_role: Role, aliases: Mapping[str, AliasLink], passage_text: str
+    claim_role: Role,
+    passage_role: Role,
+    aliases: Mapping[str, AliasLink],
+    passage_text: str,
+    ambiguous_keys: Collection[str] = (),
 ) -> tuple[bool, str | None]:
     """Return ``(matched, alias_basis)`` for two named roles in compatible slots."""
 
     if passage_role.kind != "named" or passage_role.ambiguity is not None:
+        return False, None
+    if passage_role.key in ambiguous_keys or claim_role.key in ambiguous_keys:
         return False, None
     slot = claim_role.slot.removesuffix("/alias")
     if (passage_role.slot, passage_role.attachment) != (slot, claim_role.attachment):
@@ -42,14 +75,19 @@ def match_role(
 
 
 def _bind_clause(
-    clause: Clause, roles: list[Role], passage: ParsedText, aliases: Mapping[str, AliasLink]
+    clause: Clause,
+    roles: list[Role],
+    passage: ParsedText,
+    aliases: Mapping[str, AliasLink],
+    ambiguous_keys: Collection[str],
 ) -> list[IdentityBinding]:
     """Bind one claim assertion using a single passage clause as evidence."""
 
+    relation = _clause_relation_key(clause)
     frames = [
         candidate
         for candidate in passage.clauses
-        if candidate.lemma == clause.lemma
+        if _clause_relation_key(candidate) == relation
         and candidate.factuality in ("asserted", clause.factuality)
     ]
     best_matches: dict[int, tuple[Role, str | None]] = {}
@@ -60,7 +98,7 @@ def _bind_clause(
             if role.kind != "named" or role.ambiguity is not None:
                 continue
             for other in frame.roles:
-                matched, basis = match_role(role, other, aliases, passage.text)
+                matched, basis = match_role(role, other, aliases, passage.text, ambiguous_keys)
                 if matched:
                     matches[position] = (other, basis)
                     break
@@ -90,6 +128,8 @@ def _bind_clause(
             reason = "referential pronoun has no claim-local antecedent"
         elif role.ambiguity is not None:
             reason = f"ambiguous claim binding: {role.ambiguity}"
+        elif role.key in ambiguous_keys:
+            reason = "the passage gives this name competing referents"
         elif not frames:
             reason = f"no compatible '{clause.lemma}' assertion in the passage"
         else:
@@ -104,13 +144,15 @@ def resolve_identity(claim_text: str, passage_text: str, nlp, config: V2Config) 
     claim = parse_text(claim_text, nlp, config)
     passage = parse_text(passage_text, nlp, config)
     aliases = passage_aliases(passage)
+    ambiguous = passage_ambiguous_names(passage)
 
     unique: dict[tuple[str, str], IdentityBinding] = {}
     for clause in claim.clauses:
         roles = [role for role in clause.roles if role.kind != "common"]
         if not roles:
             continue
-        for role, binding in zip(roles, _bind_clause(clause, roles, passage, aliases)):
+        bound = _bind_clause(clause, roles, passage, aliases, ambiguous)
+        for role, binding in zip(roles, bound):
             key = (binding.role, role.key)
             # A repeated assertion counts once; any unresolved occurrence is kept.
             if key not in unique or (unique[key].resolved and not binding.resolved):

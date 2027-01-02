@@ -19,7 +19,8 @@ def _nonempty_str(value: object, field: str) -> str:
 
 
 def _exact_text(value: object, field: str) -> str:
-    if not isinstance(value, str) or not value.strip():
+    # Same rule as Passage.text: whitespace is content, only "" is absent.
+    if not isinstance(value, str) or not value:
         raise ValueError(f"{field} must be a non-empty string")
     return value
 
@@ -279,8 +280,9 @@ class NliCache:
         if not isinstance(payload, str):
             raise ValueError("JSONL payload must be a string")
         parsed: list[CacheEntry] = []
-        for line_no, raw_line in enumerate(payload.splitlines(), start=1):
-            stripped = raw_line.strip()
+        # JSON strings may hold U+2028/U+2029/U+0085 raw; only "\n" ends a record.
+        for line_no, raw_line in enumerate(payload.split("\n"), start=1):
+            stripped = raw_line.strip(" \t\r")
             if not stripped:
                 continue
             try:

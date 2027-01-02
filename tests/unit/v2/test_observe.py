@@ -1432,3 +1432,240 @@ def test_error_sanitization_collapses_whitespace_and_truncates(v2_config, nlp) -
     assert "\t" not in err
     assert err.endswith("...")
     assert len(err) < 300
+
+
+# ---------------------------------------------------------------------------
+# Review round 1 regressions
+# ---------------------------------------------------------------------------
+
+
+def test_cache_hit_requires_active_config_compatibility(v2_config, nlp) -> None:
+    compat = make_compat()
+    claim = make_claim("Vale employed 20 people in 2020.")
+    passage = make_passage("p1", "Vale employed 20 people in 2020.")
+    cache = NliCache(scope_id="s1", compatibility=compat)
+    scorer = FakeScorer(default=NliScores(0.90, 0.05, 0.05005), compatibility=compat)
+
+    _, first, _ = verify_claim(claim, [passage], scorer, v2_config, cache=cache, nlp=nlp)
+    assert first.verdict is Verdict.SUPPORTED
+    assert len(scorer.calls) == 2
+
+    threshold_only = dataclasses.replace(v2_config, entailment_threshold=0.95)
+    verify_claim(claim, [passage], scorer, threshold_only, cache=cache, nlp=nlp)
+    assert len(scorer.calls) == 2
+
+    strict = dataclasses.replace(v2_config, nli_sum_tolerance=1e-6)
+    _, cached, _ = verify_claim(claim, [passage], scorer, strict, cache=cache, nlp=nlp)
+    _, uncached, _ = verify_claim(claim, [passage], scorer, strict, nlp=nlp)
+    assert cached.status is Status.INCOMPLETE
+    assert cached == uncached
+
+    for change in ({"nli_batch_size": 7}, {"nli_pair_retries": 3}, {"nli_max_length": 256}):
+        before = len(scorer.calls)
+        verify_claim(
+            claim, [passage], scorer, dataclasses.replace(v2_config, **change), cache=cache, nlp=nlp
+        )
+        assert len(scorer.calls) == before + 2, change
+
+
+@pytest.mark.parametrize("entry_point", ["build", "verify"])
+def test_default_parser_load_failure_is_recorded_not_raised(
+    v2_config, monkeypatch, entry_point
+) -> None:
+    def broken_load():
+        raise OSError("model en_core_web_sm is missing")
+
+    monkeypatch.setattr("src.v2.observe._load_spacy_nlp", broken_load)
+    claim = make_claim("Vale employed 20 people in 2020.")
+    passage = make_passage("p1", "Vale employed 20 people in 2020.")
+
+    if entry_point == "build":
+        obs = build_observations(claim, [passage], FakeScorer(), v2_config)
+        decisions = ()
+    else:
+        obs, coherent, control = verify_claim(claim, [passage], FakeScorer(), v2_config)
+        decisions = (coherent, control)
+
+    assert obs[0].identity.status is MeasurementStatus.FAILED
+    assert "en_core_web_sm is missing" in obs[0].identity.error
+    for measurement in (obs[0].numeric, obs[0].grounding, obs[0].incompatibility):
+        assert measurement.status is MeasurementStatus.UNAVAILABLE
+    assert obs[0].nli_forward.status is MeasurementStatus.SUCCESS
+    for decision in decisions:
+        assert decision.status is Status.INCOMPLETE
+        assert ReasonCode.PROCESSING_FAILURE in decision.reason_codes
+
+
+def test_cache_jsonl_round_trips_unicode_line_separators(v2_config, nlp, tmp_path) -> None:
+    compat = make_compat()
+    claim = make_claim("Vale employed 20 people in 2020.")
+    passages = [
+        make_passage(f"p{i}", f"Vale employed{separator}20 people in 2020.", start=i * 100)
+        for i, separator in enumerate(("\u2028", "\u2029", "\u0085"))
+    ]
+    cache = NliCache(scope_id="s1", compatibility=compat)
+    build_observations(
+        claim, passages, FakeScorer(compatibility=compat), v2_config, cache=cache, nlp=nlp
+    )
+
+    imported = NliCache(scope_id="s1", compatibility=compat)
+    assert imported.import_jsonl(cache.export_jsonl()) == len(cache)
+    loaded = NliCache(scope_id="s1", compatibility=compat)
+    assert loaded.load_jsonl(cache.save_jsonl(tmp_path / "cache.jsonl")) == len(cache)
+    for restored in (imported, loaded):
+        assert restored.export_jsonl() == cache.export_jsonl()
+
+
+def _rejects_blank_premise(premises, _hypotheses, _call):
+    if any(not premise.strip() for premise in premises):
+        raise NliInputError("premise must be a non-empty string", stage="preflight")
+    return [NliScores(0.90, 0.05, 0.05) for _ in premises]
+
+
+@pytest.mark.parametrize("handler", [None, _rejects_blank_premise])
+def test_whitespace_passage_with_cache_matches_uncached(v2_config, nlp, handler) -> None:
+    compat = make_compat()
+    claim = make_claim("Vale employed 20 people in 2020.")
+    passage = make_passage("p1", "   ")
+    cache = NliCache(scope_id="s1", compatibility=compat)
+
+    cached = verify_claim(
+        claim, [passage], FakeScorer(handler, compatibility=compat), v2_config, cache=cache, nlp=nlp
+    )
+    uncached = verify_claim(
+        claim, [passage], FakeScorer(handler, compatibility=compat), v2_config, nlp=nlp
+    )
+
+    assert cached == uncached
+
+
+def test_duplicate_passages_share_one_attempt_history(v2_config, nlp) -> None:
+    claim = make_claim("Vale employed 20 people in 2020.")
+    passage = make_passage("p1", "Vale employed 20 people in 2020.")
+    twin = make_passage("p2", "Vale employed 20 people in 2020.", start=100)
+    config = dataclasses.replace(v2_config, nli_reverse=False, nli_batch_size=1)
+
+    def handler(premises, _hypotheses, call):
+        if call == 1:
+            raise NliOomError("CUDA out of memory")
+        return [NliScores(0.90, 0.05, 0.05) for _ in premises]
+
+    observations, coherent, control = verify_claim(
+        claim, [passage, passage], FakeScorer(handler), config, nlp=nlp
+    )
+    assert [o.passage_id for o in observations] == ["p1", "p1"]
+    assert observations[0] == observations[1]
+    assert observations[0].nli_forward.status is MeasurementStatus.RECOVERED
+    assert coherent.status is Status.COMPLETE and control.status is Status.COMPLETE
+
+    distinct, _, _ = verify_claim(claim, [passage, twin], FakeScorer(handler), config, nlp=nlp)
+    assert [o.nli_forward.status for o in distinct] == [
+        MeasurementStatus.RECOVERED,
+        MeasurementStatus.SUCCESS,
+    ]
+
+
+def test_competing_referents_unbind_passage_numeric_subjects(v2_config, nlp) -> None:
+    claim = make_claim("IBM employed 20 people.")
+    passage = make_passage(
+        "p1",
+        "International Business Machines (IBM) met. Innovative Bio Mechanics (IBM) met. "
+        "IBM employed 35 people.",
+    )
+
+    (obs,), coherent, _ = verify_claim(claim, [passage], FakeScorer(), v2_config, nlp=nlp)
+
+    assert obs.numeric.value.state is NumericState.UNRESOLVED
+    assert "unbound subject" in obs.numeric.value.facts[0].rationale
+    assert obs.incompatibility.value.proven is False
+    assert coherent.verdict is not Verdict.CONTRADICTED
+
+
+@pytest.mark.parametrize(
+    ("claim_text", "passage_text"),
+    [
+        # 3: competing referents
+        (
+            "IBM signed the Vale agreement.",
+            "International Business Machines (IBM) met. Innovative Bio Mechanics (IBM) met. "
+            "IBM signed the Vale agreement.",
+        ),
+        # 5: fronted temporal
+        ("In 2020, Vale employed 20 people.", "Vale employed 20 people in 2019."),
+        # 6: unattached temporal
+        ("Vale won in 2020.", "Vale won in 2019."),
+        # 7: directional year
+        ("Vale was founded in 1990.", "Vale was founded by 1995."),
+        # 8: different predicate
+        ("Vale fired 35 people.", "Vale employed 20 people."),
+    ],
+)
+def test_review_findings_are_never_supported_end_to_end(
+    v2_config, nlp, claim_text, passage_text
+) -> None:
+    _, coherent, _ = verify_claim(
+        make_claim(claim_text),
+        [make_passage("p1", passage_text)],
+        FakeScorer(),
+        v2_config,
+        nlp=nlp,
+    )
+
+    assert coherent.verdict is not Verdict.SUPPORTED
+
+
+@pytest.mark.parametrize(
+    ("claim_text", "passage_text"),
+    [
+        # 13: clause disjunction
+        (
+            "Ada Lin signed the Vale agreement.",
+            "Ada Lin did not sign the Vale agreement or Ben Lin lied.",
+        ),
+        # 14: unexpanded initialism
+        (
+            "International Business Machines signed the Vale agreement.",
+            "IBM was the only signer of the Vale agreement.",
+        ),
+    ],
+)
+def test_review_findings_never_prove_contradiction_end_to_end(
+    v2_config, nlp, claim_text, passage_text
+) -> None:
+    (obs,), coherent, _ = verify_claim(
+        make_claim(claim_text),
+        [make_passage("p1", passage_text)],
+        FakeScorer(default=NliScores(0.05, 0.90, 0.05)),
+        v2_config,
+        nlp=nlp,
+    )
+
+    assert obs.incompatibility.value.proven is False
+    assert coherent.verdict is not Verdict.CONTRADICTED
+
+
+def test_elided_range_scale_mismatch_reaches_the_observation(v2_config, nlp) -> None:
+    # 9: the range is $5m-$10m, so $1m is a numeric mismatch
+    (obs,), coherent, _ = verify_claim(
+        make_claim("Vale earned between $5 and $10 million."),
+        [make_passage("p1", "Vale earned $1 million.")],
+        FakeScorer(),
+        v2_config,
+        nlp=nlp,
+    )
+
+    assert obs.numeric.value.state is NumericState.MISMATCH
+    assert coherent.verdict is not Verdict.SUPPORTED
+
+
+def test_bounded_relation_equivalent_is_supported_end_to_end(v2_config, nlp) -> None:
+    # 4: identity folds the same relation equivalents as numeric binding
+    _, coherent, _ = verify_claim(
+        make_claim("Vale was founded in 1990."),
+        [make_passage("p1", "Vale was established in 1990.")],
+        FakeScorer(),
+        v2_config,
+        nlp=nlp,
+    )
+
+    assert coherent.verdict is Verdict.SUPPORTED

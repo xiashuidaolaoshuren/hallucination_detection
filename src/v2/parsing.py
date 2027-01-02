@@ -538,6 +538,30 @@ def _is_expansion(first: str, second: str) -> bool:
     )
 
 
+def is_acronym_expansion(first: str, second: str) -> bool:
+    """True when two names could be one written initialism and its long form.
+
+    Broader than alias establishment (dotted short forms, initials that include
+    connector words); use it only to *withhold* a claim of distinctness.
+    """
+
+    short, long = sorted((first.strip(), second.strip()), key=len)
+    short = short.replace(".", "")
+    words = long.replace("-", " ").split()
+    if len(words) > 1 and words[0].casefold() == "the":
+        words = words[1:]
+    return (
+        len(short) > 1
+        and short.isupper()
+        and len(words) > 1
+        and short
+        in (
+            "".join(w[0] for w in words if w[:1].isupper()),
+            "".join(w[0] for w in words).upper(),
+        )
+    )
+
+
 _CALLED = re.compile(
     r"\s*(?:[,(]\s*(?:(?:who|which)\s+(?:is|was)\s+)?|(?:is|was)\s+)"
     r"(?:(?:also|formerly|previously)\s+)?(?:known\s+as|called)\s+",
@@ -546,12 +570,8 @@ _CALLED = re.compile(
 _FORMERLY = re.compile(r"\s*[,(]\s*formerly\s+", re.I)
 
 
-def passage_aliases(parsed: ParsedText) -> Mapping[str, AliasLink]:
-    """Direct, unambiguous symmetric alias links stated inside this one text.
-
-    A name linked to more than one other name is ambiguous and gets no link.
-    There is no transitive closure.
-    """
+def _collect_alias_candidates(parsed: ParsedText) -> dict[str, dict[str, AliasLink]]:
+    """Every alias link each name has in this text, ambiguous or not."""
 
     text, doc = parsed.text, parsed.doc
     candidates: dict[str, dict[str, AliasLink]] = {}
@@ -591,6 +611,25 @@ def passage_aliases(parsed: ParsedText) -> Mapping[str, AliasLink]:
             ):
                 add(first, second, "name copula", (start, next_end))
 
+    return candidates
+
+
+def passage_ambiguous_names(parsed: ParsedText) -> frozenset[str]:
+    """Name keys that this one text links to more than one other name (§8.4)."""
+
+    return frozenset(
+        key for key, links in _collect_alias_candidates(parsed).items() if len(links) > 1
+    )
+
+
+def passage_aliases(parsed: ParsedText) -> Mapping[str, AliasLink]:
+    """Direct, unambiguous symmetric alias links stated inside this one text.
+
+    A name linked to more than one other name is ambiguous and gets no link.
+    There is no transitive closure.
+    """
+
+    candidates = _collect_alias_candidates(parsed)
     return MappingProxyType(
         {
             key: next(iter(links.values()))

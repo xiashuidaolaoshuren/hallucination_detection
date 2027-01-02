@@ -1028,6 +1028,54 @@ def test_earliest_claim_and_passage_anchors_break_ties(nlp, v2_config) -> None:
     assert repeated == result_dup
 
 
+@pytest.mark.parametrize(
+    "claim, passage",
+    [
+        (SIGNED, "Ada Lin did not sign the Vale agreement or Ben Lin lied."),
+        ("Ada Lin signed the Vale agreement or Ben Lin lied.", DENIED),
+        ("Vale employed 20 people in 2020.", "Vale employed 35 people in 2020 or Ben Lin lied."),
+    ],
+)
+def test_clause_level_disjunction_never_proves(nlp, v2_config, claim, passage) -> None:
+    _assert_unproven(_find(nlp, v2_config, claim, passage))
+
+
+@pytest.mark.parametrize(
+    "claim, passage",
+    [
+        (
+            "International Business Machines signed the Vale agreement.",
+            "IBM was the only signer of the Vale agreement.",
+        ),
+        (
+            "IBM signed the Vale agreement.",
+            "International Business Machines was the only signer of the Vale agreement.",
+        ),
+        (
+            "International Business Machines signed the Vale agreement.",
+            "I.B.M. was the only signer of the Vale agreement.",
+        ),
+    ],
+)
+def test_unexpanded_initialism_is_not_a_distinct_signer(nlp, v2_config, claim, passage) -> None:
+    _assert_unproven(_find(nlp, v2_config, claim, passage))
+
+
+_COLLIDING = "International Business Machines (IBM) met. Innovative Bio Mechanics (IBM) met. "
+
+
+@pytest.mark.parametrize(
+    "claim, passage",
+    [
+        ("IBM signed the Vale agreement.", _COLLIDING + "IBM did not sign the Vale agreement."),
+        ("Ben Lin signed the Vale agreement.", _COLLIDING + "IBM was the only signer of the Vale agreement."),
+        ("IBM signed the Vale agreement.", _COLLIDING + "Ben Lin was the only signer of the Vale agreement."),
+    ],
+)
+def test_competing_passage_referents_never_prove(nlp, v2_config, claim, passage) -> None:
+    _assert_unproven(_find(nlp, v2_config, claim, passage))
+
+
 def test_result_is_deterministic(nlp, v2_config) -> None:
     first = _find(nlp, v2_config, SIGNED, "Ben Lin was the only signer of the Vale agreement.")
     second = _find(nlp, v2_config, SIGNED, "Ben Lin was the only signer of the Vale agreement.")

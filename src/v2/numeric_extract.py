@@ -17,7 +17,7 @@ from typing import Any
 
 from ._validation import Span
 from .config import ConfigError, V2Config
-from .numeric_compare import _resolve_unit
+from .numeric_compare import _resolve_unit, _scale_decimal
 from .observations import NumericFact, NumericInterval, NumericQualifier
 from .parsing import Clause, ParsedText, Role, parse_text
 
@@ -57,7 +57,22 @@ _CHANGE_VERBS = frozenset(
     {"increase", "decrease", "rise", "fall", "grow", "drop", "jump", "move", "shift", "go", "change"}
 )
 
-_EMPLOYMENT_VERBS = frozenset({"employ", "hire", "have", "retain", "maintain", "keep"})
+_HEADCOUNT_VERBS = frozenset({"employ", "have", "retain", "maintain", "keep"})
+_GROWTH_VERBS = frozenset({"rise", "grow", "increase"})
+_DECLINE_VERBS = frozenset({"fall", "drop", "decrease", "decline"})
+_FINANCIAL_METRICS: dict[str, str] = {
+    **{
+        noun: noun
+        for noun in (
+            "revenue", "income", "profit", "loss", "turnover", "cost", "expense", "debt",
+            "budget", "funding", "investment", "dividend", "salary", "price", "valuation",
+        )
+    },
+    "sale": "sales",
+    "sales": "sales",
+    "earning": "earnings",
+    "earnings": "earnings",
+}
 _EMPLOYMENT_GENERIC_NOUNS = frozenset(
     {"people", "person", "persons", "employee", "employees", "staff", "workforce", "personnel", "worker", "workers"}
 )
@@ -288,13 +303,18 @@ _QUARTER_RE = re.compile(
 )
 _MONTH_ALT = "|".join(_MONTH_NAMES)
 _MONTH_YEAR_RE = re.compile(
-    rf"\b(?:in|during|by|since|until|as of)\s+(?P<my>(?:{_MONTH_ALT})\.?\s+(?:1[5-9]\d{2}|20\d{2}|21\d{2}))\b",
+    rf"\b(?P<prep>in|during|by|since|until|as of)\s+(?P<my>(?:{_MONTH_ALT})\.?\s+(?:1[5-9]\d{{2}}|20\d{{2}}|21\d{{2}}))\b",
     re.I,
 )
 _YEAR_PREP_RE = re.compile(
-    r"\b(?P<prep>in|during|by|since|until|as of|for)\s+(?P<yr>(?:1[5-9]\d{2}|20\d{2}|21\d{2}))\b",
+    r"\b(?P<prep>in|during|by|since|until|before|after|as of|for)\s+(?P<yr>(?:1[5-9]\d{2}|20\d{2}|21\d{2}))(?!\w)",
     re.I,
 )
+_DECADE_RE = re.compile(r"(?<!\w)(?P<decade>(?:1[5-9]\d|20\d|21\d)0['’]?s)(?!\w)", re.I)
+# Prepositions whose year is a bound rather than the stated point in time.
+_DIRECTIONAL_PREPS = frozenset({"by", "until", "before", "since", "after"})
+# Prepositions whose year only ever scopes another assertion.
+_QUALIFIER_ONLY_PREPS = frozenset({"for", "as of"})
 _BETWEEN_RANGE_RE = re.compile(
     rf"\bbetween\s+(?P<lo>{_NUM_ATOM_SIMPLE})\s+and\s+(?P<hi>{_NUM_ATOM_SIMPLE})",
     re.I,
@@ -320,13 +340,15 @@ _MODIFIED_NUM_RE = re.compile(
     rf"|approximately|approx\.?|around|about|nearly|roughly|circa|ca\.?"
     rf"|exactly|precisely"
     rf"|>=|\u2265|<=|\u2264|>|<|~|\u2248|="
-    rf")\s*)?(?P<num>{_NUM_ATOM_SIMPLE})",
+    # A number may not start inside an identifier such as "B52" or "Q1".
+    rf")\s*)?(?!(?<=[A-Za-z0-9_])[A-Za-z0-9_])(?P<num>{_NUM_ATOM_SIMPLE})",
     re.I,
 )
 _SINGLE_ATOM_RE = re.compile(_NUM_ATOM, re.I)
 
-_CORRECTION_MARKER_RE = re.compile(
-    r"(?:^|[.!?;]\s*)(?:correction|corrigendum|erratum)\s*:\s*$",
+# The marker must open the sentence that ends at the replacing quantity.
+_CORRECTION_PREFIX_RE = re.compile(
+    r"(?:^|[.!?;]\s*)(?:correction|corrigendum|erratum)\s*:[^.!?;]*$",
     re.I,
 )
 _REVISED_TO_RE = re.compile(
@@ -353,6 +375,7 @@ class _ParsedAtom:
     percent: bool
     malformed: bool
     is_year_like: bool
+    scale: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -366,6 +389,7 @@ class _RawCandidate:
     value_span: Span  # core numeric span (e.g. "1990" inside "in 1990" or "20" inside "at least 20")
     linked_old_span: Span | None = None
     correction_verb_span: Span | None = None
+    prep: str | None = None
 
 
 @dataclass
@@ -473,11 +497,13 @@ def _parse_atom(raw: str) -> _ParsedAtom:
         return _ParsedAtom(None, currency, pct, True, False)
 
     if scale_str:
-        value = value * _SCALE_MAP[scale_str]
+        value = _scale_decimal(value, _SCALE_MAP[scale_str])
     if sign_str in ("-", "\u2212"):
-        value = -value
+        # Unary minus would round to the ambient 28-digit context.
+        value = value.copy_negate()
 
-    return _ParsedAtom(value, currency, pct, False, is_year_like)
+    scale = _SCALE_MAP[scale_str] if scale_str else None
+    return _ParsedAtom(value, currency, pct, False, is_year_like, scale)
 
 
 def _modifier_to_interval(mod: str, atom: _ParsedAtom) -> tuple[NumericInterval, str]:
@@ -507,16 +533,52 @@ def _make_range_interval(
     hi = _parse_atom(hi_raw)
     currency = lo.currency or hi.currency
     pct = lo.percent or hi.percent
-    if lo.malformed or hi.malformed or lo.value is None or hi.value is None:
+    mixed = lo.currency and hi.currency and lo.currency != hi.currency
+    if mixed or lo.malformed or hi.malformed or lo.value is None or hi.value is None:
         return NumericInterval(None, None, vague=True), "malformed", "malformed_range", currency, pct
-    if lo.value > hi.value:
+    low = lo.value
+    # "$5-10 million": the trailing scale covers both ends unless that inverts them.
+    if lo.scale is None and hi.scale is not None:
+        scaled = _scale_decimal(low, hi.scale)
+        if scaled <= hi.value:
+            low = scaled
+    if low > hi.value:
         return NumericInterval(None, None, vague=True), "reversed_range", "reversed_range", currency, pct
-    return NumericInterval(lo.value, hi.value, True, True), "range", rule_name, currency, pct
+    return NumericInterval(low, hi.value, True, True), "range", rule_name, currency, pct
 
 
 def _overlaps(span: Span, occupied: list[Span]) -> bool:
     s, e = span
     return any(s < oe and os_ < e for os_, oe in occupied)
+
+
+def _normalized_prep(raw: str) -> str:
+    return " ".join(raw.casefold().split())
+
+
+def _temporal_value(prep: str, value: str) -> str:
+    """Keep a direction in the qualifier so "before 2020" never equals "in 2020"."""
+    return f"{prep} {value}" if prep in _DIRECTIONAL_PREPS else value
+
+
+def _year_interval(prep: str, year: Decimal) -> NumericInterval:
+    if prep in ("by", "until"):
+        return NumericInterval(None, year, False, True)
+    if prep == "before":
+        return NumericInterval(None, year, False, False)
+    if prep == "since":
+        return NumericInterval(year, None, True, False)
+    if prep == "after":
+        return NumericInterval(year, None, False, False)
+    return NumericInterval.exact(year)
+
+
+def _is_prep_object(doc: Any, start: int, prep: str) -> bool:
+    """True when the token at ``start`` is the object of ``prep``, not a count."""
+    return any(
+        t.idx == start and t.dep_ == "pobj" and t.head.lower_ == prep.split()[-1]
+        for t in doc
+    )
 
 
 def _trim_span(text: str, start: int, end: int) -> Span:
@@ -533,9 +595,10 @@ def _trim_span(text: str, start: int, end: int) -> Span:
 
 
 def _scan_candidates(
-    masked: str,
+    doc: Any,
 ) -> tuple[list[_RawCandidate], list[tuple[Span, str, str]]]:
     """Return ``(quantity_candidates, temporal_spans)`` in text order."""
+    masked = doc.text
     occupied: list[Span] = []
     candidates: list[_RawCandidate] = []
     temporals: list[tuple[Span, str, str]] = []  # (span, canonical_value, kind)
@@ -604,7 +667,15 @@ def _scan_candidates(
         if _overlaps(full, occupied):
             continue
         my_val = " ".join(m.group("my").split()).casefold()
+        my_val = _temporal_value(_normalized_prep(m.group("prep")), my_val)
         temporals.append((m.span("my"), my_val, "temporal"))
+        claim(full)
+
+    for m in _DECADE_RE.finditer(masked):
+        full = m.span("decade")
+        if _overlaps(full, occupied):
+            continue
+        temporals.append((full, m.group("decade").casefold(), "temporal"))
         claim(full)
 
     # 3. Ranges (between X and Y, from X to Y, X–Y / X-Y).
@@ -652,7 +723,8 @@ def _scan_candidates(
     # 4. Prepositional years (may become primary year OR temporal qualifier in Stage 2).
     for m in _YEAR_PREP_RE.finditer(masked):
         yr_span = m.span("yr")
-        if _overlaps(yr_span, occupied):
+        prep = _normalized_prep(m.group("prep"))
+        if _overlaps(yr_span, occupied) or not _is_prep_object(doc, yr_span[0], prep):
             continue
         atom = _parse_atom(masked[yr_span[0] : yr_span[1]])
         assert atom.value is not None
@@ -660,7 +732,8 @@ def _scan_candidates(
             _RawCandidate(
                 span=yr_span,
                 kind="year_prep",
-                quantity=NumericInterval.exact(atom.value),
+                prep=prep,
+                quantity=_year_interval(prep, atom.value),
                 currency=None,
                 percent=False,
                 rule_suffix="year_prep",
@@ -781,6 +854,12 @@ def _unit_after_span(
     # Stop if there is punctuation (other than space) before the first word.
     if word_matches[0].start() > 0:
         return None, None, None, None, [], False
+    # Letters glued to the number are a unit only when unambiguous ("5km"), never
+    # a single letter ("1980s", "$5m"); anything else abstains.
+    if offset == 0:
+        glued = word_matches[0].group(0).rstrip(".")
+        if len(glued) < 2 or glued.casefold() not in _SINGLE_ALLOWED_UNITS:
+            return glued.casefold(), "unknown", glued, (end, end + len(glued)), [], True
 
     qualifiers: list[NumericQualifier] = []
     idx = 0
@@ -1059,7 +1138,8 @@ def _extract_location_qualifiers(doc: Any, masked: str) -> list[tuple[Span, str,
 
 def _unit_compatible(unit_a: str | None, unit_b: str | None) -> bool:
     """Guard replacement links so incompatible units never supersede each other."""
-    return _resolve_unit(unit_a).dimension == _resolve_unit(unit_b).dimension
+    spec_a, spec_b = _resolve_unit(unit_a), _resolve_unit(unit_b)
+    return spec_a.known and spec_b.known and spec_a.dimension == spec_b.dimension
 
 
 def _is_primary_year(
@@ -1069,7 +1149,7 @@ def _is_primary_year(
     masked: str,
 ) -> bool:
     """Decide whether a ``in <YEAR>`` candidate is a primary fact or temporal qualifier."""
-    if cand.kind != "year_prep":
+    if cand.kind != "year_prep" or cand.prep in _QUALIFIER_ONLY_PREPS:
         return False
     if clause is None:
         return False
@@ -1113,29 +1193,29 @@ def _resolve_relation(
             if _FOUNDING_NOUN_RE.search(clause_text):
                 return "founded", None, None
 
-    # Employment verbs or explicit employment nouns.
+    # Employment verbs or explicit employment nouns.  The predicate is preserved
+    # outside the listed equivalents: firing 20 is not employing 20.
+    headcount = is_fragment or not lemma or lemma in _HEADCOUNT_VERBS
     if domain_kind in ("employment", "employment_subgroup"):
-        return "employee_headcount", "people", None
+        return ("employee_headcount" if headcount else f"employment:{lemma}"), "people", None
 
-    if lemma in _EMPLOYMENT_VERBS:
-        if domain_kind == "currency" or currency is not None:
-            return "revenue", currency, None
-        # "Vale had a workforce of 20" / "Vale had a staff of 20"
-        if clause is not None:
-            clause_text = masked[slice(*clause.span)].casefold()
-            if re.search(r"\b(?:workforce|staff|personnel|headcount)\s+of\b", clause_text):
-                return "employee_headcount", "people", None
+    # "Vale had a workforce of 20" / "Vale had a staff of 20"
+    if lemma in _HEADCOUNT_VERBS and currency is None and domain_kind != "currency":
+        clause_text = masked[slice(*clause.span)].casefold()
+        if re.search(r"\b(?:workforce|staff|personnel|headcount)\s+of\b", clause_text):
+            return "employee_headcount", "people", None
 
-    # Growth / revenue / sales verbs and nouns.
-    if lemma in ("rise", "grow", "increase", "fall", "drop", "decrease"):
+    # Growth and decline are opposite relations.
+    if lemma in _GROWTH_VERBS or lemma in _DECLINE_VERBS:
         if _detect_rose_to(masked, span):
             # "rose to 10%" is a level, not a delta/growth rate!
             return "level", ("%" if pct else None), None
         if pct or domain_kind in ("percent", "growth"):
-            return "growth", "%", None
+            return ("growth" if lemma in _GROWTH_VERBS else "decline"), "%", None
 
     if domain_kind == "growth":
-        return "growth", ("%" if pct or raw_noun != "growth" else None), None
+        direction = "decline" if raw_noun == "decrease" else "growth"
+        return direction, ("%" if pct or raw_noun != "growth" else None), None
 
     if domain_kind == "participant":
         return "participants", "participants", None
@@ -1144,23 +1224,37 @@ def _resolve_relation(
         return "population", "residents", None
 
     if domain_kind == "distance":
-        return "distance", raw_noun, None
+        stated = is_fragment or lemma in ("", "be", "measure", "span")
+        return ("distance" if stated else f"distance:{lemma}"), raw_noun, None
 
     if domain_kind == "currency" or currency is not None:
         unit = currency or raw_noun
         if unit in _COMPOUND_ALLOWED_UNITS:
             unit = _COMPOUND_ALLOWED_UNITS[unit]
-        if lemma in ("earn", "make", "generate", "report"):
+        metrics = {
+            _FINANCIAL_METRICS[r.key]
+            for r in (clause.roles if clause else ())
+            if r.kind == "common" and r.key in _FINANCIAL_METRICS
+        }
+        if len(metrics) > 1:
+            return None, unit, "ambiguous_metric"
+        if metrics:
+            return metrics.pop(), unit, None
+        if lemma in ("earn", "generate"):
             return "revenue", unit, None
         if lemma == "sell":
             return "sales", unit, None
-        return "amount", unit, None
+        if is_fragment or not lemma:
+            return "amount", unit, None
+        return f"currency:{lemma}", unit, None
 
     if domain_kind == "percent" or pct:
         if clause is not None:
             clause_text = masked[slice(*clause.span)].casefold()
-            if re.search(r"\bgrowth\s+of\b", clause_text):
+            if re.search(r"\b(?:growth|increase)\s+of\b", clause_text):
                 return "growth", "%", None
+            if re.search(r"\b(?:decrease|decline)\s+of\b", clause_text):
+                return "decline", "%", None
         return "percent", "%", None
 
     if domain_kind == "measurement":
@@ -1223,9 +1317,10 @@ def _attach_qualifiers(
     temporals: list[tuple[Span, str, str]],
     locations: list[tuple[Span, str, int]],
     doc: Any,
-) -> None:
-    if not drafts:
-        return
+    clauses: tuple[Clause, ...],
+) -> list[tuple[Span, str, str]]:
+    """Attach qualifiers to drafts and return the temporals no draft can own."""
+    unattached: list[tuple[Span, str, str]] = []
 
     def owner_for_temporal(t_span: Span) -> _DraftFact | None:
         t_toks = _tokens_for_span(doc, t_span)
@@ -1253,11 +1348,27 @@ def _attach_qualifiers(
             # Do not attach across a sentence boundary or intervening 'and'/'or'.
             if not _has_intervening_conjunction(doc, chosen.span, t_span) and not _has_intervening_disjunction(doc, chosen.span, t_span):
                 return chosen
+        # 3. Fronted temporal: the next draft of the same sentence and clause.
+        clause = _owner_clause(clauses, [t.i for t in t_toks])
+        if clause is not None:
+            following = [
+                d
+                for d in drafts
+                if d.span[0] >= t_span[1]
+                and d.span[1] <= t_toks[0].sent.end_char
+                and d.clause_id == clause.id
+            ]
+            if following:
+                chosen = min(following, key=lambda d: d.span[0])
+                if not _has_intervening_conjunction(doc, t_span, chosen.span) and not _has_intervening_disjunction(doc, t_span, chosen.span):
+                    return chosen
         return None
 
     for t_span, t_val, t_kind in temporals:
         owner = owner_for_temporal(t_span)
-        if owner is not None:
+        if owner is None:
+            unattached.append((t_span, t_val, t_kind))
+        else:
             # Avoid duplicating an identical qualifier.
             if not any(q.kind == t_kind and q.value == t_val for q in owner.qualifiers):
                 owner.qualifiers.append(NumericQualifier(t_kind, t_val, t_span))
@@ -1286,6 +1397,48 @@ def _attach_qualifiers(
         if owner is not None:
             if not any(q.kind == "location" and q.value == l_val for q in owner.qualifiers):
                 owner.qualifiers.append(NumericQualifier("location", l_val, l_span))
+    return unattached
+
+
+def _unbound_temporal_draft(span: Span) -> _DraftFact:
+    """An unresolved fact so that a stated date is never treated as 'not numeric'."""
+    return _DraftFact(
+        span=span,
+        value_span=span,
+        quantity=NumericInterval(None, None, vague=True),
+        subject=None,
+        relation=None,
+        unit=None,
+        qualifiers=[],
+        rule_suffix="unbound_temporal",
+        abstain_reason="unbound_temporal",
+    )
+
+
+def _abstain_disjoined(draft: _DraftFact) -> None:
+    """Neither side of an ``or``/``nor`` is asserted on its own."""
+    draft.disjoined = True
+    draft.subject = None
+    draft.relation = None
+    draft.abstain_reason = "disjoined_conjunct"
+
+
+def _disjoined_clause_ids(doc: Any, clauses: tuple[Clause, ...]) -> set[int]:
+    """Ids of clauses that are alternatives of a clause-level ``or``/``nor``."""
+    by_head = {clause.head_index: clause.id for clause in clauses}
+    found: set[int] = set()
+    for token in doc:
+        if token.lower_ not in ("or", "nor") or token.head.i not in by_head:
+            continue
+        group = [token.head]
+        while group[0].dep_ == "conj" and group[0].head.i in by_head:
+            group = [group[0].head]
+        for member in group:
+            group.extend(c for c in member.children if c.dep_ == "conj" and c.i in by_head)
+        # A single member means the conjunction joins nouns, not clauses.
+        if len(group) > 1:
+            found.update(by_head[member.i] for member in group)
+    return found
 
 
 def _resolve_coordination(drafts: list[_DraftFact], doc: Any) -> None:
@@ -1300,10 +1453,8 @@ def _resolve_coordination(drafts: list[_DraftFact], doc: Any) -> None:
         if cur.sentence_index != prev.sentence_index or cur.clause_id != prev.clause_id:
             continue
         if _has_intervening_disjunction(doc, prev.span, cur.span):
-            cur.disjoined = True
-            cur.subject = None
-            cur.relation = None
-            cur.abstain_reason = "disjoined_conjunct"
+            _abstain_disjoined(prev)
+            _abstain_disjoined(cur)
             continue
         if not _has_intervening_conjunction(doc, prev.span, cur.span):
             continue
@@ -1397,7 +1548,7 @@ def _link_corrections(drafts: list[_DraftFact], masked: str) -> None:
         return cands[0] if len(cands) == 1 else None
 
     for i, d in enumerate(drafts):
-        if d.replaces is not None or d.is_erroneous_ref:
+        if d.replaces is not None or d.is_erroneous_ref or d.disjoined:
             continue
 
         # Pattern B: "..., [later] revised/corrected/updated/amended to Y"
@@ -1426,7 +1577,7 @@ def _link_corrections(drafts: list[_DraftFact], masked: str) -> None:
                 last_end = max(c.span[1] for c in earlier)
                 between = masked[last_end : d.span[0]]
                 # Match "Correction: Vale was founded in " ending at d.
-                if re.search(r"(?:^|[.!?;]\s*)(?:correction|corrigendum|erratum)\s*:", between, re.I):
+                if _CORRECTION_PREFIX_RE.search(between):
                     # Verify no scope mismatch and exactly one unambiguous antecedent.
                     ant = unique_antecedent(d, d.span[0], require_exact_key=True)
                     if ant is not None and not d.unit_uncertain and not ant.unit_uncertain:
@@ -1494,8 +1645,8 @@ def extract_facts_from_parsed(parsed: ParsedText, config: V2Config) -> list[Nume
     version = config.rule_versions["numeric_extraction"]
     clauses = parsed.clauses
 
-    candidates, temporals = _scan_candidates(masked)
-    if not candidates:
+    candidates, temporals = _scan_candidates(doc)
+    if not candidates and not temporals:
         return []
 
     # Pre-identify which clauses have non-year_prep primary candidates.
@@ -1515,7 +1666,9 @@ def extract_facts_from_parsed(parsed: ParsedText, config: V2Config) -> list[Nume
             if not _is_primary_year(cand, clause, has_other, masked):
                 # Demote to temporal qualifier.
                 yr_text = masked[cand.value_span[0] : cand.value_span[1]]
-                temporals.append((cand.value_span, yr_text.casefold(), "temporal"))
+                temporals.append(
+                    (cand.value_span, _temporal_value(cand.prep, yr_text.casefold()), "temporal")
+                )
                 continue
 
         # Malformed / reversed / vague non-numeric quantifier: retain unresolved candidate.
@@ -1567,7 +1720,7 @@ def extract_facts_from_parsed(parsed: ParsedText, config: V2Config) -> list[Nume
         if clause is not None and not has_named_or_pronoun:
             clause_prefix = masked[clause.span[0] : cand.span[0]].casefold()
             metric_noun_match = re.search(
-                r"\b(revenue|sales|income|profit)\s+(?:growth|increase|decrease)\s+of\s*$",
+                r"\b(revenue|sales|income|profit)\s+(growth|increase|decrease|decline)\s+of\s*$",
                 clause_prefix,
             )
         is_fragment = not has_named_or_pronoun and metric_noun_match is None and (
@@ -1615,7 +1768,8 @@ def extract_facts_from_parsed(parsed: ParsedText, config: V2Config) -> list[Nume
                 subject = f"metric:{metric_noun_match.group(1)}"
                 is_metric_subject = True
                 if relation in (None, "percent"):
-                    relation = "growth"
+                    direction = metric_noun_match.group(2)
+                    relation = "decline" if direction in ("decrease", "decline") else "growth"
             else:
                 subject, is_metric_subject, subj_abstain = _clause_subject(clause, doc, relation)
                 if subj_abstain is not None:
@@ -1672,9 +1826,15 @@ def extract_facts_from_parsed(parsed: ParsedText, config: V2Config) -> list[Nume
     temporals.sort(key=lambda t: (t[0][0], t[0][1]))
 
     locations = _extract_location_qualifiers(doc, masked)
-    _attach_qualifiers(drafts, temporals, locations, doc)
+    unattached = _attach_qualifiers(drafts, temporals, locations, doc, clauses)
     _resolve_coordination(drafts, doc)
+    disjoined = _disjoined_clause_ids(doc, clauses)
+    for draft in drafts:
+        if draft.clause_id in disjoined:
+            _abstain_disjoined(draft)
     _link_corrections(drafts, masked)
+    # Added last so coordination and corrections can never bind them.
+    drafts.extend(_unbound_temporal_draft(t_span) for t_span, _, _ in unattached)
 
     facts: list[NumericFact] = []
     for d in drafts:

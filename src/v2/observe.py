@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -41,7 +41,13 @@ from .observations import (
     NumericFact,
     PassageObservation,
 )
-from .parsing import AliasLink, ParsedText, parse_text, passage_aliases
+from .parsing import (
+    AliasLink,
+    ParsedText,
+    parse_text,
+    passage_aliases,
+    passage_ambiguous_names,
+)
 
 
 def _sanitize_error(stage: str, cause: object, *, batch_size: int | None = None) -> str:
@@ -104,9 +110,19 @@ def _project_passage_facts(
     claim_facts: Sequence[NumericFact],
     passage_facts: Sequence[NumericFact],
     aliases: Mapping[str, AliasLink],
+    ambiguous_keys: Collection[str] = (),
 ) -> list[NumericFact]:
-    """Keep literal passage facts and add direct one-hop alias copies for bound claim subjects."""
+    """Keep literal passage facts and add direct one-hop alias copies for bound claim subjects.
 
+    A subject with competing referents in this passage is unbound, not dropped.
+    """
+
+    passage_facts = [
+        replace(fact, subject=None)
+        if fact.subject is not None and _normalize_subject(fact.subject) in ambiguous_keys
+        else fact
+        for fact in passage_facts
+    ]
     claim_subjects = {
         _normalize_subject(fact.subject)
         for fact in claim_facts
@@ -149,6 +165,13 @@ def _load_spacy_nlp() -> Any:
     import spacy  # noqa: PLC0415 - lazy local import so empty calls stay lightweight
 
     return spacy.load("en_core_web_sm")
+
+
+def _unloadable_parser(cause: Exception) -> Any:
+    def parse(_text: str) -> Any:
+        raise cause
+
+    return parse
 
 
 def _preflight_inputs(
@@ -229,6 +252,14 @@ def _finalize_success(item: _NliWorkItem, scores: NliScores) -> None:
     )
 
 
+def _scores_valid(measurement: Measurement[NliScores], sum_tolerance: float) -> bool:
+    try:
+        validate_nli_scores(measurement.value, sum_tolerance)
+    except ValueError:
+        return False
+    return True
+
+
 def _run_nli_direction(
     claim: PreparedClaim,
     passages: list[Passage],
@@ -258,6 +289,9 @@ def _run_nli_direction(
                 "scorer must expose an immutable NliCompatibility when cache is provided"
             )
         scorer_compat = raw_compat
+        # Scores recorded under other NLI settings are neither reused nor stored.
+        if not scorer_compat.matches_config(config):
+            cache = None
 
     results: list[Measurement[NliScores] | None] = [None] * n_passages
     work_items: list[_NliWorkItem] = []
@@ -274,7 +308,7 @@ def _run_nli_direction(
             assert scorer_compat is not None
             key = cache.key_for_pair(claim, passage, direction, compatibility=scorer_compat)
             hit = cache.lookup(key)
-            if hit is not None:
+            if hit is not None and _scores_valid(hit, config.nli_sum_tolerance):
                 results[idx] = hit
                 continue
             pair = (premise, hypothesis)
@@ -472,11 +506,19 @@ def build_observations(
 ) -> list[PassageObservation]:
     """Run all HD-V2-001 measurements per claim–passage pair without silent fallbacks."""
 
-    passage_list = _preflight_inputs(claim, passages, config, cache)
-    if not passage_list:
+    requested = _preflight_inputs(claim, passages, config, cache)
+    if not requested:
         return []
+    # A repeated passage is measured once (preflight guarantees equal copies).
+    passage_list = list({p.passage_id: p for p in requested}.values())
 
-    raw_nlp = _load_spacy_nlp() if nlp is None else nlp
+    raw_nlp = nlp
+    if raw_nlp is None:
+        try:
+            raw_nlp = _load_spacy_nlp()
+        except Exception as exc:
+            # Surface the load failure through the per-passage parse envelope.
+            raw_nlp = _unloadable_parser(exc)
     memo_nlp = _MemoNlp(raw_nlp)
 
     # Run independent NLI measurements first for every passage pair.
@@ -549,7 +591,10 @@ def build_observations(
                 raw_passage_facts = extract_facts_from_parsed(passage_parsed, config)
                 aliases = passage_aliases(passage_parsed)
                 projected_facts = _project_passage_facts(
-                    claim_facts, raw_passage_facts, aliases
+                    claim_facts,
+                    raw_passage_facts,
+                    aliases,
+                    passage_ambiguous_names(passage_parsed),
                 )
             except Exception as exc:
                 numeric_m = _failed_once("numeric.extract_passage", exc)
@@ -611,7 +656,8 @@ def build_observations(
             )
         )
 
-    return observations
+    by_id = {o.passage_id: o for o in observations}
+    return [by_id[p.passage_id] for p in requested]
 
 
 def verify_claim(

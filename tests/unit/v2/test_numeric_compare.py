@@ -270,8 +270,8 @@ def test_mismatch_takes_precedence_over_partial_match_and_unresolved(v2_config):
         ("1", "lb", "16", "oz", FactResult.MATCH),
         ("1", "hr", "60", "minutes", FactResult.MATCH),
         ("10", "%", "10", "percent", FactResult.MATCH),
-        ("10", "widgets", "10", "widgets", FactResult.MATCH),
-        ("10", "widgets", "20", "widgets", FactResult.MISMATCH),
+        ("10", "widgets", "10", "widgets", FactResult.UNRESOLVED),
+        ("10", "widgets", "20", "widgets", FactResult.UNRESOLVED),
         ("10", "widgets", "10", "gadgets", FactResult.UNRESOLVED),
         ("1990", None, "1990", None, FactResult.MATCH),
         ("1990", None, "1990", "years", FactResult.UNRESOLVED),
@@ -289,6 +289,23 @@ def test_unit_conversion_and_unknown_units(
     result = compare_facts([cf], [pf], v2_config)
 
     assert result.facts[0].result is expected
+
+
+@pytest.mark.parametrize("unit", ["furlongs", "pounds", "widgets"])
+@pytest.mark.parametrize("passage_value", ["same", "other"])
+def test_unknown_units_are_unresolved_even_when_spelled_alike(v2_config, unit, passage_value):
+    claim_value, other_value = ("10", "20") if unit == "widgets" else ("5", "8")
+    cf = _exact(claim_value, relation="distance", unit=unit)
+    pf = _exact(
+        claim_value if passage_value == "same" else other_value,
+        relation="distance",
+        unit=unit,
+    )
+
+    result = compare_facts([cf], [pf], v2_config)
+
+    assert result.facts[0].result is FactResult.UNRESOLVED
+    assert ReasonCode.NUMERIC_UNRESOLVED in result.facts[0].reason_codes
 
 
 def test_unit_conversion_preserves_exact_decimal_precision(v2_config):
@@ -640,6 +657,47 @@ def test_order_invariance_over_passage_facts(v2_config):
     second = compare_facts([cf], [p_c, p_a, p_b], v2_config)
 
     assert first == second
+
+
+def _rejected_candidates():
+    year_2019 = (NumericQualifier("temporal", "2019"),)
+    year_2020 = (NumericQualifier("temporal", "2020"),)
+    return [
+        _exact("20", qualifiers=year_2019, span=(0, 2)),
+        _exact("20", relation="founded", qualifiers=year_2020, span=(10, 12)),
+        _exact("20", subject="Acme", qualifiers=year_2020, span=(20, 22)),
+        _exact("20", subject=None, relation=None, qualifiers=year_2020, span=(30, 32)),
+    ]
+
+
+_REJECTION_NOTES = (
+    "Rejected passage candidates: ",
+    "[0, 2) (qualifiers differ)",
+    "[10, 12) (relationship differs)",
+    "[20, 22) (subject differs)",
+    "[30, 32) (unbound subject, unbound relationship)",
+)
+
+
+@pytest.mark.parametrize(
+    ("aligned_value", "expected"),
+    [(None, FactResult.UNRESOLVED), ("20", FactResult.MATCH), ("35", FactResult.MISMATCH)],
+)
+def test_rejected_passage_candidates_are_retained_with_reasons(v2_config, aligned_value, expected):
+    qualifiers = (NumericQualifier("temporal", "2020"),)
+    claim = _exact("20", qualifiers=qualifiers)
+    passage = _rejected_candidates()
+    if aligned_value is not None:
+        passage.append(_exact(aligned_value, qualifiers=qualifiers, span=(40, 42)))
+
+    result = compare_facts([claim], passage, v2_config)
+
+    assert result.facts[0].result is expected
+    for note in _REJECTION_NOTES:
+        assert note in result.facts[0].rationale
+    assert "[40, 42) (" not in result.facts[0].rationale
+    assert compare_facts([claim], list(reversed(passage)), v2_config) == result
+    assert loads(dumps(result), Numeric) == result
 
 
 def test_invalid_inputs_raise_value_error(v2_config):

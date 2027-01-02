@@ -316,6 +316,85 @@ def test_passage_aliases_are_symmetric_and_cite_the_definition(nlp) -> None:
     assert text[slice(*link.span)] == "International Business Machines (IBM)"
 
 
+@pytest.mark.parametrize(
+    "claim, passage",
+    [
+        (
+            "IBM signed the Vale agreement.",
+            "International Business Machines (IBM) met. Innovative Bio Mechanics (IBM) met. "
+            "IBM signed the Vale agreement.",
+        ),
+        (
+            "Ada King signed the Vale agreement.",
+            "Ada King, also known as Ada Lin, sang. Ada King, also known as Ada Ray, sang. "
+            "Ada King signed the Vale agreement.",
+        ),
+    ],
+)
+def test_competing_referents_leave_the_shared_name_unresolved(nlp, claim, passage) -> None:
+    identity = bind(nlp, claim, passage)
+
+    assert unresolved(identity) == {claim.split(" signed")[0]}
+    assert resolved(identity) == {"Vale"}
+    (binding,) = [b for b in identity.bindings if not b.resolved]
+    assert "competing referents" in binding.reason
+
+
+def test_non_colliding_name_still_resolves_beside_competing_referents(nlp) -> None:
+    passage = (
+        "International Business Machines (IBM) met. Innovative Bio Mechanics (IBM) met. "
+        "International Business Machines signed the Vale agreement."
+    )
+
+    assert bind(nlp, "International Business Machines signed the Vale agreement.", passage).all_resolved
+
+
+@pytest.mark.parametrize(
+    "claim, passage",
+    [
+        ("Vale was founded in 1990.", "Vale was established in 1990."),
+        ("Vale was founded in 1990.", "Vale was incorporated in 1990."),
+        ("Vale employed 20 people.", "Vale had 20 employees."),
+        ("Vale employed 20 people.", "Vale had a workforce of 20."),
+        ("Vale employed 20 people.", "Vale had a staff of 20."),
+    ],
+)
+def test_bounded_relation_equivalents_bind_roles(nlp, claim, passage) -> None:
+    identity = bind(nlp, claim, passage)
+
+    assert identity.all_resolved
+    assert resolved(identity) == {"Vale"}
+
+
+@pytest.mark.parametrize(
+    "claim, passage",
+    [
+        ("Vale employed 20 people.", "Vale had a car."),
+        ("Vale employed 20 people.", "Vale fired 20 employees."),
+        ("Ada founded Vale.", "Ada found Vale."),
+        ("Vale was founded in 1990.", "Vale expanded in 1990."),
+    ],
+)
+def test_other_relations_do_not_bind_as_equivalents(nlp, claim, passage) -> None:
+    assert not bind(nlp, claim, passage).all_resolved
+
+
+@pytest.mark.parametrize(
+    "first, second, expected",
+    [
+        ("IBM", "International Business Machines", True),
+        ("International Business Machines", "I.B.M.", True),
+        ("DOD", "Department of Defense", True),
+        ("IBM", "Innovative Bio Labs", False),
+        ("Ada", "Ada Lin", False),
+    ],
+)
+def test_acronym_expansion_recognition(first, second, expected) -> None:
+    from src.v2.parsing import is_acronym_expansion
+
+    assert is_acronym_expansion(first, second) is expected
+
+
 def test_unsupported_rule_revision_fails(nlp) -> None:
     config = dataclasses.replace(
         CONFIG, rule_versions={**CONFIG.rule_versions, "identity": "v999"}

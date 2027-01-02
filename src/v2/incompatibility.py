@@ -9,6 +9,7 @@ human labels.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -16,8 +17,18 @@ from ._validation import Span
 from .config import ConfigError, V2Config
 from .enums import FactResult, NumericState, ReasonCode
 from .identity import match_role, role_label
+from .numeric_extract import _disjoined_clause_ids
 from .observations import Incompatibility, Numeric, NumericFact, NumericFactResult
-from .parsing import AliasLink, Clause, Cue, ParsedText, Role, passage_aliases
+from .parsing import (
+    AliasLink,
+    Clause,
+    Cue,
+    ParsedText,
+    Role,
+    is_acronym_expansion,
+    passage_aliases,
+    passage_ambiguous_names,
+)
 
 
 INCOMPATIBILITY_RULE_VERSION = "v1"
@@ -379,7 +390,14 @@ def _conj_connector_ok(ctx: _ParsedContext, clause: Clause) -> bool:
     return len(coordinators) == 1 and coordinators[0].lower_ == "and"
 
 
+def _in_clause_disjunction(ctx: _ParsedContext, clause: Clause) -> bool:
+    """Neither alternative of an ``or``/``nor`` clause coordination is asserted."""
+    return clause.id in _disjoined_clause_ids(ctx.doc, ctx.parsed.clauses)
+
+
 def _clause_root_or_conj_ok(ctx: _ParsedContext, clause: Clause) -> bool:
+    if _in_clause_disjunction(ctx, clause):
+        return False
     if clause.factuality != "asserted":
         return False
     if clause.relation not in {"root", "conj"}:
@@ -849,6 +867,7 @@ def _roles_compatible(
     passage_role: _FrameRole,
     aliases: dict[str, AliasLink],
     passage_text: str,
+    ambiguous_keys: Collection[str],
 ) -> tuple[str | None, Span | None] | None:
     if claim_role.ambiguity is not None or passage_role.ambiguity is not None:
         return None
@@ -856,7 +875,7 @@ def _roles_compatible(
         return None
     if claim_role.kind == "named" and passage_role.kind == "named":
         matched, basis = match_role(
-            claim_role.mapped, passage_role.mapped, aliases, passage_text
+            claim_role.mapped, passage_role.mapped, aliases, passage_text, ambiguous_keys
         )
         if not matched:
             return None
@@ -881,6 +900,7 @@ def _match_role_lists(
     passage_roles: tuple[_FrameRole, ...],
     aliases: dict[str, AliasLink],
     passage_text: str,
+    ambiguous_keys: Collection[str],
 ) -> list[tuple[_FrameRole, _FrameRole, str | None, Span | None]] | None:
     if len(claim_roles) != len(passage_roles):
         return None
@@ -894,7 +914,7 @@ def _match_role_lists(
         options: list[tuple[int, str | None, Span | None]] = []
         for position in passage_order:
             compatible = _roles_compatible(
-                claim_role, passage_roles[position], aliases, passage_text
+                claim_role, passage_roles[position], aliases, passage_text, ambiguous_keys
             )
             if compatible is not None:
                 options.append((position, compatible[0], compatible[1]))
@@ -939,6 +959,7 @@ def _distinct_named_roles(
     claim_role: _FrameRole,
     passage_role: _FrameRole,
     aliases: dict[str, AliasLink],
+    ambiguous_keys: Collection[str],
 ) -> bool:
     if claim_role.kind != "named" or passage_role.kind != "named":
         return False
@@ -950,6 +971,10 @@ def _distinct_named_roles(
         return False
     claim_key, passage_key = claim_role.key, passage_role.key
     if claim_key == passage_key:
+        return False
+    if claim_key in ambiguous_keys or passage_key in ambiguous_keys:
+        return False
+    if is_acronym_expansion(claim_role.mapped.mention, passage_role.mapped.mention):
         return False
     for key, other_key in ((passage_key, claim_key), (claim_key, passage_key)):
         link = aliases.get(key)
@@ -1155,6 +1180,7 @@ def _denial_proofs(
     passage_frames: tuple[_Frame, ...],
     aliases: dict[str, AliasLink],
     passage_text: str,
+    ambiguous_keys: Collection[str],
 ) -> list[_Proof]:
     proofs: list[_Proof] = []
     for claim_frame in claim_frames:
@@ -1170,7 +1196,7 @@ def _denial_proofs(
             ) != passage_frame.residue_signature(exclude_exclusivity=False):
                 continue
             pairing = _match_role_lists(
-                claim_frame.roles, passage_frame.roles, aliases, passage_text
+                claim_frame.roles, passage_frame.roles, aliases, passage_text, ambiguous_keys
             )
             if pairing is None:
                 continue
@@ -1213,6 +1239,7 @@ def _exclusive_proofs(
     passage_frames: tuple[_Frame, ...],
     aliases: dict[str, AliasLink],
     passage_text: str,
+    ambiguous_keys: Collection[str],
 ) -> list[_Proof]:
     proofs: list[_Proof] = []
     for claim_frame in claim_frames:
@@ -1239,7 +1266,7 @@ def _exclusive_proofs(
             if len(passage_agents) != 1:
                 continue
             passage_agent = passage_agents[0]
-            if not _distinct_named_roles(claim_agent, passage_agent, aliases):
+            if not _distinct_named_roles(claim_agent, passage_agent, aliases, ambiguous_keys):
                 continue
             if claim_frame.tense != passage_frame.tense:
                 continue
@@ -1254,7 +1281,7 @@ def _exclusive_proofs(
                 role for role in passage_frame.roles if role is not passage_agent
             )
             pairing = _match_role_lists(
-                claim_rest, passage_rest, aliases, passage_text
+                claim_rest, passage_rest, aliases, passage_text, ambiguous_keys
             )
             if pairing is None:
                 continue
@@ -1315,6 +1342,8 @@ def _numeric_context_ok(ctx: _ParsedContext, span: Span) -> bool:
     if len(owners) != 1:
         return False
     clause = owners[0]
+    if _in_clause_disjunction(ctx, clause):
+        return False
     if clause.factuality != "asserted":
         return False
     if clause.relation not in {"root", "conj"}:
@@ -1538,11 +1567,12 @@ def find_incompatibility(
     passage_frames = _build_frames(passage_ctx)
 
     proofs: list[_Proof] = []
+    ambiguous = passage_ambiguous_names(passage_parsed)
     proofs.extend(
-        _denial_proofs(claim_frames, passage_frames, aliases, passage_text)
+        _denial_proofs(claim_frames, passage_frames, aliases, passage_text, ambiguous)
     )
     proofs.extend(
-        _exclusive_proofs(claim_frames, passage_frames, aliases, passage_text)
+        _exclusive_proofs(claim_frames, passage_frames, aliases, passage_text, ambiguous)
     )
     proofs.extend(_numeric_proofs(claim_ctx, passage_ctx, numeric))
 
