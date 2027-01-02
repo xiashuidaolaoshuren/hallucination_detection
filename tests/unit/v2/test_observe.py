@@ -1669,3 +1669,116 @@ def test_bounded_relation_equivalent_is_supported_end_to_end(v2_config, nlp) -> 
     )
 
     assert coherent.verdict is Verdict.SUPPORTED
+
+
+# ---------------------------------------------------------------------------
+# Review round 2 regressions
+# ---------------------------------------------------------------------------
+
+
+_FAKE_MAPPING = {"contradiction": 0, "neutral": 1, "entailment": 2}
+
+
+def _fake_detector(*, max_pos: int = 512, tok_max: int = 512, token_width: int = 8):
+    id2label = {index: label for label, index in _FAKE_MAPPING.items()}
+    model = _FakeModel(id2label=id2label, logits=[[0.0, 0.0, 6.0]], max_pos=max_pos)
+    tokenizer = _FakeTokenizer(model_max_length=tok_max, token_width=token_width)
+    return _FakeDetector(model, tokenizer, _FAKE_MAPPING)
+
+
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        {"max_length": 256},
+        {"batch_size": 7},
+        {"pair_retries": 3},
+        {"sum_tolerance": 0.001},
+    ],
+)
+def test_adapter_rejects_metadata_that_differs_from_config(v2_config, mismatch) -> None:
+    with pytest.raises(NliCompatibilityError):
+        ColabNliScorer(
+            _fake_detector(), config=v2_config, compatibility=make_compat(**mismatch)
+        )
+
+
+@pytest.mark.parametrize("window", [{"max_pos": 384}, {"tok_max": 384}])
+def test_adapter_rejects_a_narrower_detector_window_at_bind_time(
+    v2_config, nlp, window
+) -> None:
+    with pytest.raises(NliCompatibilityError):
+        ColabNliScorer(_fake_detector(**window), config=v2_config, compatibility=make_compat())
+
+    lazy = ColabNliScorer(
+        detector_factory=lambda: _fake_detector(**window),
+        config=v2_config,
+        compatibility=make_compat(),
+        torch_module=_FakeTorch(),
+    )
+    text = "Vale employed 20 people."
+    with pytest.raises(NliCompatibilityError):
+        verify_claim(make_claim(text), [make_passage("p1", text)], lazy, v2_config, nlp=nlp)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("scorer_max_length", [512, 256])
+def test_active_max_length_is_enforced_on_the_adapter(
+    v2_config, nlp, cached, scorer_max_length
+) -> None:
+    active = dataclasses.replace(v2_config, nli_max_length=256)
+    bound = dataclasses.replace(v2_config, nli_max_length=scorer_max_length)
+    compat = make_compat(max_length=scorer_max_length)
+    detector = _fake_detector(token_width=300)
+    scorer = ColabNliScorer(
+        detector, config=bound, compatibility=compat, torch_module=_FakeTorch()
+    )
+    cache = NliCache(scope_id="s1", compatibility=compat) if cached else None
+    text = "Vale employed 20 people."
+
+    (obs,), decision, _ = verify_claim(
+        make_claim(text), [make_passage("p1", text)], scorer, active, cache=cache, nlp=nlp
+    )
+
+    assert detector.model.calls == 0
+    assert decision.status is Status.INCOMPLETE
+    assert "NliOverlengthError" in obs.nli_forward.error
+
+
+@pytest.mark.parametrize(
+    ("claim_text", "passage_text"),
+    [
+        # 2: a later clause's fronted date
+        (
+            "Vale employed 20 people in 2020.",
+            "Vale employed 20 people, but in 2020 Vale employed 35 people.",
+        ),
+        # 3: directional quarter
+        ("Vale employed 20 people in Q1 2021.", "Vale employed 20 people by Q1 2021."),
+        # 4: different metric
+        ("Vale's revenue rose 10%.", "Vale's profit rose 10%."),
+        # 5: different named participant
+        ("Vale paid Ada $5 million.", "Vale paid Ben $7 million."),
+        # 6: comma/or chain
+        ("Vale employed 20 people.", "Vale employed 35 people, 25 people or 20 people."),
+        # 7: trailing bound
+        ("Vale employed 20 people.", "Vale employed 35 people or fewer."),
+        # 8: glued dash range
+        ("Vale weighs 6kg.", "Vale weighs 5-7kg."),
+        # 9: spaced letter after a currency amount
+        ("Vale raised $5 M.", "Vale raised €5 M."),
+        # 10: level versus change
+        ("Vale's revenue declined 10%.", "Vale's revenue declined to 30%."),
+    ],
+)
+def test_round2_counterexamples_are_insufficient_end_to_end(
+    v2_config, nlp, claim_text, passage_text
+) -> None:
+    _, decision, _ = verify_claim(
+        make_claim(claim_text),
+        [make_passage("p1", passage_text)],
+        FakeScorer(),
+        v2_config,
+        nlp=nlp,
+    )
+
+    assert decision.verdict is Verdict.INSUFFICIENT_EVIDENCE

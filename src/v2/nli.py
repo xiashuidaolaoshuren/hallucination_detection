@@ -364,6 +364,11 @@ class ColabNliScorer:
             )
         if compatibility.padding is not True:
             raise NliCompatibilityError("ColabNliScorer requires compatibility.padding=True")
+        if not compatibility.matches_config(config):
+            raise NliCompatibilityError(
+                "compatibility batch_size, pair_retries, sum_tolerance and max_length "
+                "must equal the active NLI configuration"
+            )
 
         self._config = config
         self._compatibility = compatibility
@@ -416,6 +421,11 @@ class ColabNliScorer:
         if hasattr(model, "eval") and callable(model.eval):
             model.eval()
         self._max_length = effective_max_length(self._config.nli_max_length, tokenizer, model)
+        if self._max_length != self._compatibility.max_length:
+            raise NliCompatibilityError(
+                f"detector window {self._max_length} does not match compatibility "
+                f"max_length {self._compatibility.max_length}"
+            )
         self._label_idx = dict(canonical)
         self._detector = detector
 
@@ -433,8 +443,17 @@ class ColabNliScorer:
         self._torch_module = torch
         return torch
 
-    def score(self, premises: list[str], hypotheses: list[str]) -> list[NliScores]:
-        """Run one strict non-truncating forward batch; never retries or substitutes fallbacks."""
+    def score(
+        self,
+        premises: list[str],
+        hypotheses: list[str],
+        *,
+        max_length: int | None = None,
+    ) -> list[NliScores]:
+        """Run one strict non-truncating forward batch; never retries or substitutes fallbacks.
+
+        ``max_length`` narrows the window to an active configuration's cap.
+        """
 
         self._pair_calls += 1
         p_list, h_list = _preflight_batch(premises, hypotheses)
@@ -469,9 +488,12 @@ class ColabNliScorer:
                 f"unexpected tokenized input_ids shape {shape} for batch size {len(p_list)}",
                 stage="tokenize",
             )
-        if shape[1] > self._max_length:
+        limit = self._max_length
+        if max_length is not None:
+            limit = min(limit, effective_max_length(max_length, tokenizer, model))
+        if shape[1] > limit:
             raise NliOverlengthError(
-                f"tokenized width {shape[1]} exceeds effective max_length {self._max_length}",
+                f"tokenized width {shape[1]} exceeds effective max_length {limit}",
                 stage="tokenize",
             )
 

@@ -18,6 +18,7 @@ from .grounding import compute_grounding
 from .identity import resolve_identity
 from .incompatibility import find_incompatibility
 from .nli import (
+    ColabNliScorer,
     NliCompatibility,
     NliCompatibilityError,
     NliDirection,
@@ -345,6 +346,11 @@ def _run_nli_direction(
         for start in range(0, len(work_items), batch_size)
     )
 
+    # The adapter was bound to one window; the active configuration may be narrower.
+    window = (
+        {"max_length": config.nli_max_length} if isinstance(scorer, ColabNliScorer) else {}
+    )
+
     while queue:
         chunk = queue.popleft()
         size = len(chunk)
@@ -352,6 +358,7 @@ def _run_nli_direction(
             raw_outputs = scorer.score(
                 [item.premise for item in chunk],
                 [item.hypothesis for item in chunk],
+                **window,
             )
         except (NliOverlengthError, NliInputError) as exc:
             err_msg = _sanitize_error(
@@ -411,6 +418,9 @@ def _run_nli_direction(
                 else:
                     _finalize_failed(item)
             continue
+        except NliCompatibilityError:
+            # A lazily bound detector with bad metadata is a setup error, not a retry.
+            raise
         except Exception as exc:
             is_nli_err = isinstance(exc, NliError)
             stage = exc.stage if is_nli_err else "score"

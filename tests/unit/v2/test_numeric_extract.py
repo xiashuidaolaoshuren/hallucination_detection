@@ -811,3 +811,253 @@ def test_correction_marker_must_introduce_the_replacing_sentence(nlp) -> None:
     result = _compare(nlp, "Vale was founded in 1990.", passage)
     assert result.state is NumericState.UNRESOLVED
     assert ReasonCode.COMPETING_VALUES in result.reason_codes
+
+
+# ---------------------------------------------------------------------------
+# Round 2 review findings
+# ---------------------------------------------------------------------------
+
+
+def _by_value(facts: list[NumericFact], value: str) -> NumericFact:
+    (fact,) = [f for f in facts if f.quantity == NumericInterval.exact(Decimal(value))]
+    return fact
+
+
+@pytest.mark.parametrize(
+    "passage",
+    [
+        "Vale employed 20 people, but in 2020 Vale employed 35 people.",
+        "Vale employed 20 people in 2019, but in 2020 Vale employed 35 people.",
+        "Vale employed 20 people; in 2020 Vale employed 35 people.",
+    ],
+)
+def test_fronted_temporal_of_a_later_clause_does_not_attach_backwards(nlp, passage) -> None:
+    facts = _extract(nlp, passage)
+    assert ("temporal", "2020") in _quals(_by_value(facts, "35"))
+    assert ("temporal", "2020") not in _quals(_by_value(facts, "20"))
+    assert _compare(nlp, "Vale employed 20 people in 2020.", passage).state is NumericState.MISMATCH
+
+
+def test_fronted_location_of_a_later_clause_does_not_attach_backwards(nlp) -> None:
+    facts = _extract(nlp, "Vale employed 20 people in Paris, but in Oslo Vale employed 35 people.")
+    assert ("location", "oslo") in _quals(_by_value(facts, "35"))
+    assert ("location", "oslo") not in _quals(_by_value(facts, "20"))
+
+
+@pytest.mark.parametrize(
+    ("claim", "passage"),
+    [
+        ("Vale employed 20 people in Q1 2021.", "Vale employed 20 people by Q1 2021."),
+        ("Vale employed 20 people in the 1980s.", "Vale employed 20 people before the 1980s."),
+        ("Vale employed 30 people.", "Vale employed 20 people before March 2020."),
+        ("Vale employed 30 people.", "Vale employed 20 people after March 2020."),
+        ("Vale employed 30 people.", "Vale employed 20 people in early 2020."),
+        ("Vale employed 30 people.", "Vale employed 20 people in mid-2020."),
+        ("Vale employed 30 people.", "Vale employed 20 people in late 2020."),
+        ("Vale employed 30 people.", "Vale employed 20 people in the early 1980s."),
+    ],
+)
+def test_qualified_dates_stay_qualifiers(nlp, claim, passage) -> None:
+    (fact,) = _extract(nlp, passage)
+    assert fact.quantity == NumericInterval.exact(Decimal("20"))
+    assert [k for k, _ in _quals(fact)] == ["temporal"], fact
+    assert _compare(nlp, claim, passage).state is NumericState.UNRESOLVED
+
+
+@pytest.mark.parametrize(
+    ("text", "unit"),
+    [("Vale weighs 5-7kg.", "kg"), ("Vale ran 5–10km.", "km")],
+)
+def test_glued_unit_on_a_dash_range_is_one_fact(nlp, text, unit) -> None:
+    (fact,) = _extract(nlp, text)
+    hi = Decimal("7") if unit == "kg" else Decimal("10")
+    assert fact.quantity == NumericInterval(Decimal("5"), hi, True, True)
+    assert fact.unit == unit
+
+
+@pytest.mark.parametrize(
+    ("claim", "passage", "state"),
+    [
+        ("Vale weighs 6kg.", "Vale weighs 5-7kg.", NumericState.UNRESOLVED),
+        ("Vale weighs 5-7kg.", "Vale weighs 6kg.", NumericState.MATCH),
+        ("Vale weighs 10kg.", "Vale weighs 5-7kg.", NumericState.MISMATCH),
+        ("Vale ran 10km.", "Vale ran 5–10km.", NumericState.UNRESOLVED),
+    ],
+)
+def test_glued_dash_range_comparison(nlp, claim, passage, state) -> None:
+    assert _compare(nlp, claim, passage).state is state
+
+
+def test_ambiguous_glued_suffix_on_a_dash_range_abstains(nlp) -> None:
+    facts = _extract(nlp, "Vale weighs 5-7k.")
+    assert facts and all(f.subject is None and f.relation is None for f in facts)
+    assert any(f.rule_id.endswith(".unknown_unit") for f in facts)
+
+
+@pytest.mark.parametrize(
+    ("passage", "state"),
+    [
+        ("Vale's revenue rose to €10 million.", NumericState.UNRESOLVED),
+        ("Vale's revenue rose to €5 million.", NumericState.UNRESOLVED),
+        ("Vale's revenue rose to $5 million.", NumericState.MISMATCH),
+    ],
+)
+def test_level_after_change_verb_keeps_its_currency(nlp, passage, state) -> None:
+    claim = "Vale's revenue rose to $10 million."
+    (fact,) = _extract(nlp, claim)
+    assert fact.unit == "usd"
+    assert _compare(nlp, claim, passage).state is state
+
+
+def test_spaced_letter_after_currency_amount_abstains(nlp) -> None:
+    (fact,) = _extract(nlp, "Vale raised $5 M.")
+    assert fact.unit != "m" and fact.subject is None and fact.relation is None
+    assert fact.rule_id.endswith(".ambiguous_unit")
+    assert _compare(nlp, "Vale raised $5 M.", "Vale raised €5 M.").state is NumericState.UNRESOLVED
+
+
+def test_matching_currency_code_after_amount_is_kept(nlp) -> None:
+    (fact,) = _extract(nlp, "Vale raised $5 million USD.")
+    assert fact.unit == "usd" and fact.subject == "vale"
+
+
+@pytest.mark.parametrize(
+    ("claim", "passage"),
+    [
+        ("Vale's revenue declined 10%.", "Vale's revenue declined to 10%."),
+        ("Vale's revenue declined 10%.", "Vale's revenue declined to 30%."),
+        ("Vale's revenue had grown to 10%.", "Vale's revenue grew 10%."),
+        ("Vale's margin rose 5%.", "Vale's margin rose from 5% to 10%."),
+    ],
+)
+def test_levels_and_changes_do_not_align(nlp, claim, passage) -> None:
+    assert _compare(nlp, claim, passage).state is NumericState.UNRESOLVED
+
+
+def test_change_from_to_yields_start_and_end_levels(nlp) -> None:
+    start, end = _extract(nlp, "Vale's revenue declined from 10% to 5%.")
+    assert start.quantity == NumericInterval.exact(Decimal("10"))
+    assert start.relation.endswith("start_level")
+    assert end.quantity == NumericInterval.exact(Decimal("5"))
+    assert end.relation.endswith("level") and not end.relation.endswith("start_level")
+
+
+@pytest.mark.parametrize(
+    ("claim", "passage"),
+    [
+        ("Vale's revenue rose 10%.", "Vale's profit rose 20%."),
+        ("Vale's revenue increased by $5 million.", "Vale's revenue decreased by $10 million."),
+        ("Vale accepted 5 participants.", "Vale rejected 10 participants."),
+        ("Vale enrolled 500 participants.", "Vale excluded 50 participants."),
+        ("Vale had 1000 residents.", "Vale lost 50 residents."),
+        ("Vale weighed 10 kg.", "Vale lifted 10 kg."),
+        ("Vale lasted 5 years.", "Vale delayed 5 years."),
+        ("Vale won 40%.", "Vale lost 40%."),
+    ],
+)
+def test_metric_and_predicate_are_preserved(nlp, claim, passage) -> None:
+    assert _compare(nlp, claim, passage).state is NumericState.UNRESOLVED
+
+
+@pytest.mark.parametrize(
+    ("claim", "passage", "state"),
+    [
+        ("Revenue rose 10% in 2020.", "Revenue growth of 10% in 2020.", NumericState.MATCH),
+        ("Vale's revenue rose 10%.", "Vale's revenue rose 20%.", NumericState.MISMATCH),
+        ("Vale enrolled 500 participants.", "Vale enrolled 50 participants.", NumericState.MISMATCH),
+    ],
+)
+def test_same_metric_and_predicate_still_compare(nlp, claim, passage, state) -> None:
+    assert _compare(nlp, claim, passage).state is state
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Vale employed 35 people, 25 people or 20 people.",
+        "35 people, 25 people or 20 people",
+        "Vale employed 35, 25, or 20 people.",
+    ],
+)
+def test_comma_or_chain_abstains_every_item(nlp, text) -> None:
+    facts = _extract(nlp, text)
+    assert len(facts) == 3
+    assert all(f.subject is None and f.relation is None for f in facts), facts
+    for claim in ("20 people", "35 people"):
+        assert _compare(nlp, claim, text).state is NumericState.UNRESOLVED
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Vale employed 20 people in 2020 or in 2021.",
+        "20 people in 2020 or in 2021",
+        "In 2020 or in 2021, Vale employed 20 people.",
+        "In 2020 or 2021, Vale employed 20 people.",
+        "Vale employed 20 people in Oslo or Paris.",
+    ],
+)
+def test_disjoined_qualifiers_abstain_the_quantity(nlp, text) -> None:
+    fact = _by_value(_extract(nlp, text), "20")
+    assert fact.subject is None and fact.relation is None
+    for claim in (
+        "Vale employed 20 people in 2020.",
+        "Vale employed 20 people in 2021.",
+        "Vale employed 20 people in Oslo.",
+    ):
+        assert _compare(nlp, claim, text).state is NumericState.UNRESOLVED
+
+
+@pytest.mark.parametrize(
+    "tail",
+    ["or fewer", "or less", "or below", "and below", "and under"],
+)
+def test_trailing_upper_bound(nlp, tail) -> None:
+    passage = f"Vale employed 35 people {tail}."
+    (fact,) = _extract(nlp, passage)
+    assert fact.quantity == NumericInterval(None, Decimal("35"), False, True)
+    assert fact.subject == "vale"
+    assert _compare(nlp, "Vale employed 20 people.", passage).state is NumericState.UNRESOLVED
+    assert _compare(nlp, "Vale employed 40 people.", passage).state is NumericState.MISMATCH
+
+
+@pytest.mark.parametrize(
+    "passage",
+    [
+        "Vale employed 20 people or more.",
+        "Vale employed 20 people or above.",
+        "Vale employed 20 people and above.",
+        "Vale employed 20 people and up.",
+        "Vale employed 20 or more people.",
+    ],
+)
+def test_trailing_lower_bound(nlp, passage) -> None:
+    (fact,) = _extract(nlp, passage)
+    assert fact.quantity == NumericInterval(Decimal("20"), None, True, False)
+    assert fact.subject == "vale" and fact.unit == "people"
+    assert _compare(nlp, "Vale employed 35 people.", passage).state is NumericState.UNRESOLVED
+    assert _compare(nlp, "Vale employed 10 people.", passage).state is NumericState.MISMATCH
+
+
+def test_trailing_bound_matches_itself_and_keeps_later_qualifiers(nlp) -> None:
+    text = "Vale employed 35 people or fewer in 2020."
+    (fact,) = _extract(nlp, text)
+    assert ("temporal", "2020") in _quals(fact)
+    assert _compare(nlp, text, text).state is NumericState.MATCH
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Vale employed 35 people or less than 20.",
+        "Vale employed 35 people and over 10 contractors.",
+    ],
+)
+def test_prefix_modifier_of_a_later_number_is_not_a_trailing_bound(nlp, text) -> None:
+    first = _extract(nlp, text)[0]
+    assert first.quantity == NumericInterval.exact(Decimal("35"))
+
+
+def test_trailing_bound_conflicting_with_a_prefix_bound_abstains(nlp) -> None:
+    (fact,) = _extract(nlp, "Vale employed at most 35 people or more.")
+    assert fact.subject is None and fact.relation is None

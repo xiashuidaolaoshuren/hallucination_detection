@@ -297,20 +297,33 @@ _CORRECTION_FROM_TO_RE = re.compile(
     rf"\b(?P<verb>corrected|revised|updated|amended)\s+from\s+(?P<old>{_NUM_ATOM_SIMPLE})\s+to\s+(?P<new>{_NUM_ATOM_SIMPLE})",
     re.I,
 )
+_YEAR_NUM = r"(?:1[5-9]\d{2}|20\d{2}|21\d{2})"
+_DATE_PREP = r"in|during|for|by|since|until|before|after|as of"
+_PERIOD_PART = r"(?:(?P<part>early|mid|late)(?:\s+|-))"
+_DATE_LEAD = rf"(?:\b(?P<prep>{_DATE_PREP})\s+(?:the\s+)?{_PERIOD_PART}?)?"
 _QUARTER_RE = re.compile(
-    r"(?:\b(?:in|during|for)\s+)?(?P<q>Q[1-4]\s+(?:1[5-9]\d{2}|20\d{2}|21\d{2}))\b",
+    rf"{_DATE_LEAD}(?<![A-Za-z0-9_])(?P<q>Q[1-4]\s+{_YEAR_NUM})\b",
     re.I,
 )
 _MONTH_ALT = "|".join(_MONTH_NAMES)
 _MONTH_YEAR_RE = re.compile(
-    rf"\b(?P<prep>in|during|by|since|until|as of)\s+(?P<my>(?:{_MONTH_ALT})\.?\s+(?:1[5-9]\d{{2}}|20\d{{2}}|21\d{{2}}))\b",
+    rf"\b(?P<prep>{_DATE_PREP})\s+(?:the\s+)?{_PERIOD_PART}?(?P<my>(?:{_MONTH_ALT})\.?\s+{_YEAR_NUM})\b",
+    re.I,
+)
+# "in early 2020" / "in mid-2020": never a plain year, never "-2020".
+_MODIFIED_YEAR_RE = re.compile(
+    rf"\b(?P<prep>{_DATE_PREP})\s+(?:the\s+)?{_PERIOD_PART}(?P<yr>{_YEAR_NUM})(?!\w)",
     re.I,
 )
 _YEAR_PREP_RE = re.compile(
     r"\b(?P<prep>in|during|by|since|until|before|after|as of|for)\s+(?P<yr>(?:1[5-9]\d{2}|20\d{2}|21\d{2}))(?!\w)",
     re.I,
 )
-_DECADE_RE = re.compile(r"(?<!\w)(?P<decade>(?:1[5-9]\d|20\d|21\d)0['’]?s)(?!\w)", re.I)
+_ALTERNATIVE_YEAR_RE = re.compile(rf"\s+(?:or|nor)\s+(?P<yr>{_YEAR_NUM})(?!\w)", re.I)
+_DECADE_RE = re.compile(
+    rf"{_DATE_LEAD}(?<!\w)(?P<decade>(?:1[5-9]\d|20\d|21\d)0['’]?s)(?!\w)",
+    re.I,
+)
 # Prepositions whose year is a bound rather than the stated point in time.
 _DIRECTIONAL_PREPS = frozenset({"by", "until", "before", "since", "after"})
 # Prepositions whose year only ever scopes another assertion.
@@ -324,7 +337,7 @@ _FROM_TO_RANGE_RE = re.compile(
     re.I,
 )
 _DASH_RANGE_RE = re.compile(
-    rf"(?<!\w)(?P<lo>{_NUM_ATOM_SIMPLE})\s*[\u2013\u2014-]\s*(?P<hi>{_NUM_ATOM_SIMPLE})(?!\w)",
+    rf"(?<!\w)(?P<lo>{_NUM_ATOM_SIMPLE})\s*[\u2013\u2014-]\s*(?P<hi>{_NUM_ATOM_SIMPLE})(?![\d_])",
     re.I,
 )
 _VAGUE_QUANT_RE = re.compile(
@@ -345,6 +358,13 @@ _MODIFIED_NUM_RE = re.compile(
     re.I,
 )
 _SINGLE_ATOM_RE = re.compile(_NUM_ATOM, re.I)
+# "35 people or fewer": the "or"/"and" belongs to the bound, not to a second item.
+# "or less than 20" / "and over 10" open a new quantity instead.
+_TRAILING_BOUND_RE = re.compile(
+    r"[ \t]*\b(?:(?P<upper>or\s+(?:fewer|less|below)|and\s+(?:below|under))"
+    r"|(?P<lower>or\s+(?:more|above)|and\s+(?:above|up)))(?![\w-])(?!\s+(?:than\b|to\b|[\d$€£]))",
+    re.I,
+)
 
 # The marker must open the sentence that ends at the replacing quantity.
 _CORRECTION_PREFIX_RE = re.compile(
@@ -594,6 +614,36 @@ def _trim_span(text: str, start: int, end: int) -> Span:
 # ---------------------------------------------------------------------------
 
 
+_CHANGE_PAST_FORMS = frozenset(
+    {
+        "corrected", "revised", "updated", "amended", "changed", "increased",
+        "decreased", "declined", "rose", "risen", "fell", "fallen", "grew", "grown",
+        "dropped", "jumped", "moved", "shifted", "went",
+    }
+)
+# Forms that double as nouns ("increases from 5 to 10") only count as verbs.
+_CHANGE_PRESENT_FORMS = frozenset(
+    {
+        "rise", "rises", "rising", "fall", "falls", "falling", "grow", "grows",
+        "growing", "increase", "increases", "increasing", "decrease", "decreases",
+        "decreasing", "decline", "declines", "declining", "drop", "drops", "dropping",
+    }
+)
+
+
+def _follows_change_verb(doc: Any, masked: str, start: int) -> bool:
+    words = list(re.finditer(r"[A-Za-z]+", masked[max(0, start - 40) : start]))
+    if not words:
+        return False
+    word = words[-1].group(0).casefold()
+    if word in _CHANGE_PAST_FORMS:
+        return True
+    if word not in _CHANGE_PRESENT_FORMS:
+        return False
+    at = max(0, start - 40) + words[-1].start()
+    return any(t.idx == at and t.pos_ in ("VERB", "AUX") for t in doc)
+
+
 def _scan_candidates(
     doc: Any,
 ) -> tuple[list[_RawCandidate], list[tuple[Span, str, str]]]:
@@ -653,30 +703,24 @@ def _scan_candidates(
         )
         claim(full)
 
-    # 2. Temporal quarters and month+year (always temporal qualifiers).
-    for m in _QUARTER_RE.finditer(masked):
-        full = m.span()
-        if _overlaps(full, occupied):
-            continue
-        q_val = " ".join(m.group("q").split()).casefold()
-        temporals.append((m.span("q"), q_val, "temporal"))
-        claim(full)
-
-    for m in _MONTH_YEAR_RE.finditer(masked):
-        full = m.span()
-        if _overlaps(full, occupied):
-            continue
-        my_val = " ".join(m.group("my").split()).casefold()
-        my_val = _temporal_value(_normalized_prep(m.group("prep")), my_val)
-        temporals.append((m.span("my"), my_val, "temporal"))
-        claim(full)
-
-    for m in _DECADE_RE.finditer(masked):
-        full = m.span("decade")
-        if _overlaps(full, occupied):
-            continue
-        temporals.append((full, m.group("decade").casefold(), "temporal"))
-        claim(full)
+    # 2. Quarters, month+year, modified years and decades (always temporal qualifiers).
+    for pattern, group in (
+        (_QUARTER_RE, "q"),
+        (_MONTH_YEAR_RE, "my"),
+        (_MODIFIED_YEAR_RE, "yr"),
+        (_DECADE_RE, "decade"),
+    ):
+        for m in pattern.finditer(masked):
+            full = m.span()
+            if _overlaps(full, occupied):
+                continue
+            value = " ".join(m.group(group).split()).casefold()
+            if m.group("part"):
+                value = f"{m.group('part').casefold()} {value}"
+            if m.group("prep"):
+                value = _temporal_value(_normalized_prep(m.group("prep")), value)
+            temporals.append((m.span(group), value, "temporal"))
+            claim(full)
 
     # 3. Ranges (between X and Y, from X to Y, X–Y / X-Y).
     for m in _BETWEEN_RANGE_RE.finditer(masked):
@@ -692,14 +736,7 @@ def _scan_candidates(
         if _overlaps(full, occupied):
             continue
         # Do not treat change/correction "from X to Y" as a range.
-        prefix = masked[max(0, full[0] - 40) : full[0]].casefold()
-        prefix_words = re.findall(r"[a-z]+", prefix)
-        prev_word = prefix_words[-1] if prefix_words else ""
-        if prev_word in (
-            "corrected", "revised", "updated", "amended", "changed",
-            "increased", "decreased", "rose", "fell", "grew", "dropped",
-            "jumped", "moved", "shifted", "went",
-        ):
+        if _follows_change_verb(doc, masked, full[0]):
             # Let individual numbers be handled below (not as a range).
             continue
         q, kind, rule, cur, pct = _make_range_interval(m.group("lo"), m.group("hi"), "range_from_to")
@@ -741,6 +778,29 @@ def _scan_candidates(
             )
         )
         claim(yr_span)
+        alternative = _ALTERNATIVE_YEAR_RE.match(masked, yr_span[1])
+        if alternative is None:
+            continue
+        alt_span = alternative.span("yr")
+        if _overlaps(alt_span, occupied) or not any(
+            t.idx == alt_span[0] and t.dep_ == "conj" and t.head.idx == yr_span[0]
+            for t in doc
+        ):
+            continue
+        alt_year = _parse_atom(masked[alt_span[0] : alt_span[1]]).value
+        candidates.append(
+            _RawCandidate(
+                span=alt_span,
+                kind="year_prep",
+                prep=prep,
+                quantity=_year_interval(prep, alt_year),
+                currency=None,
+                percent=False,
+                rule_suffix="year_prep",
+                value_span=alt_span,
+            )
+        )
+        claim(alt_span)
 
     # 5. Vague non-numeric quantifiers (several, many, dozens of, ...).
     for m in _VAGUE_QUANT_RE.finditer(masked):
@@ -1129,6 +1189,13 @@ def _extract_location_qualifiers(doc: Any, masked: str) -> list[tuple[Span, str,
         # Gather contiguous compound PROPN tokens.
         parts = [c for c in pobj.subtree if c.pos_ == "PROPN"]
         parts.sort(key=lambda t: t.i)
+        # "in Oslo Vale employed": the parser can fold the following clause's
+        # subject into the place name when that verb is left without one.
+        verb = tok.head
+        if verb.pos_ == "VERB" and not any(c.dep_.startswith("nsubj") for c in verb.children):
+            subjects = {t.lower_ for t in doc if t.dep_.startswith("nsubj")}
+            while len(parts) > 1 and parts[-1].lower_ in subjects and parts[-1].i < verb.i:
+                parts.pop()
         s = parts[0].idx
         e = parts[-1].idx + len(parts[-1])
         val = " ".join(t.text for t in parts).casefold()
@@ -1162,10 +1229,59 @@ def _is_primary_year(
     return False
 
 
-def _detect_rose_to(masked: str, span: Span) -> bool:
-    """True when a growth verb is followed by ``to`` before the quantity (level, not delta)."""
-    prefix = masked[max(0, span[0] - 32) : span[0]].casefold()
-    return bool(re.search(r"\b(?:rose|grew|increased|fell|dropped|decreased)\s+(?:from\s+\S+\s+)?to\s*$", prefix))
+def _detect_change_role(masked: str, clause: Clause, span: Span) -> str | None:
+    """The stated level a ``from``/``to`` quantity names, as opposed to a change."""
+    prefix = masked[max(clause.span[0], span[0] - 16) : span[0]]
+    if re.search(r"\bfrom\s*$", prefix, re.I):
+        return "start_level"
+    if re.search(r"\bto\s*$", prefix, re.I):
+        return "level"
+    return None
+
+
+def _clause_metric(
+    clause: Clause | None, masked: str, span: Span, is_metric_subject: bool
+) -> tuple[str | None, bool]:
+    """Return ``(metric, ambiguous)`` naming what a change or level measures.
+
+    A metric subject already carries the metric in the fact's subject key.
+    """
+    if clause is None or is_metric_subject:
+        return None, False
+    text = masked[slice(*clause.span)]
+    found = set()
+    for word in re.findall(r"[A-Za-z]+", text):
+        low = word.casefold()
+        for form in (low, low[:-1] if low.endswith("s") else low):
+            if form == "margin":
+                found.add(form)
+                break
+            if form in _FINANCIAL_METRICS:
+                found.add(_FINANCIAL_METRICS[form])
+                break
+    if not found:
+        common = {
+            r.key
+            for r in clause.roles
+            if r.kind == "common" and r.slot in ("agent", "subject")
+        }
+        if len(common) == 1:
+            found = common
+    if len(found) > 1:
+        return None, True
+    return (found.pop() if found else None), False
+
+
+def _trailing_bound(
+    masked: str, end: int, value_span: Span, candidates: list[_RawCandidate]
+) -> tuple[int, bool] | None:
+    """Return ``(end, is_upper)`` of a bound phrase stated right after ``end``."""
+    m = _TRAILING_BOUND_RE.match(masked, end)
+    if m is None:
+        return None
+    if any(c.value_span != value_span and _overlaps(c.span, [(end, m.end())]) for c in candidates):
+        return None
+    return m.end(), m.group("upper") is not None
 
 
 def _resolve_relation(
@@ -1178,9 +1294,19 @@ def _resolve_relation(
     masked: str,
     span: Span,
     is_fragment: bool,
+    is_metric_subject: bool,
 ) -> tuple[str | None, str | None, str | None]:
     """Return ``(relation, unit, abstain_reason)``."""
     lemma = clause.lemma if clause else ""
+
+    def of_metric(suffix: str, unit: str | None) -> tuple[str | None, str | None, str | None]:
+        metric, ambiguous = _clause_metric(clause, masked, span, is_metric_subject)
+        if ambiguous:
+            return None, unit, "ambiguous_metric"
+        return (f"{metric}:{suffix}" if metric else suffix), unit, None
+
+    def preserving(relation: str, stative: tuple[str, ...]) -> str:
+        return relation if is_fragment or lemma in ("", *stative) else f"{relation}:{lemma}"
 
     # Founding / year predicates.
     if cand_kind == "year_prep" and lemma in _YEAR_PREDICATE_MAP:
@@ -1207,21 +1333,27 @@ def _resolve_relation(
 
     # Growth and decline are opposite relations.
     if lemma in _GROWTH_VERBS or lemma in _DECLINE_VERBS:
-        if _detect_rose_to(masked, span):
+        role = _detect_change_role(masked, clause, span)
+        if role is not None:
             # "rose to 10%" is a level, not a delta/growth rate!
-            return "level", ("%" if pct else None), None
+            level_unit = "%" if pct else (currency or raw_noun)
+            return of_metric(role, _COMPOUND_ALLOWED_UNITS.get(level_unit, level_unit))
+        direction = "growth" if lemma in _GROWTH_VERBS else "decline"
         if pct or domain_kind in ("percent", "growth"):
-            return ("growth" if lemma in _GROWTH_VERBS else "decline"), "%", None
+            return of_metric(direction, "%")
+        if domain_kind in ("currency", "measurement") or currency is not None:
+            delta_unit = currency or raw_noun
+            return of_metric(direction, _COMPOUND_ALLOWED_UNITS.get(delta_unit, delta_unit))
 
     if domain_kind == "growth":
         direction = "decline" if raw_noun == "decrease" else "growth"
-        return direction, ("%" if pct or raw_noun != "growth" else None), None
+        return of_metric(direction, "%" if pct or raw_noun != "growth" else None)
 
     if domain_kind == "participant":
-        return "participants", "participants", None
+        return preserving("participants", ("have", "include", "be")), "participants", None
 
     if domain_kind == "resident":
-        return "population", "residents", None
+        return preserving("population", ("have", "be")), "residents", None
 
     if domain_kind == "distance":
         stated = is_fragment or lemma in ("", "be", "measure", "span")
@@ -1252,16 +1384,16 @@ def _resolve_relation(
         if clause is not None:
             clause_text = masked[slice(*clause.span)].casefold()
             if re.search(r"\b(?:growth|increase)\s+of\b", clause_text):
-                return "growth", "%", None
+                return of_metric("growth", "%")
             if re.search(r"\b(?:decrease|decline)\s+of\b", clause_text):
-                return "decline", "%", None
-        return "percent", "%", None
+                return of_metric("decline", "%")
+        return preserving("percent", ("be",)), "%", None
 
     if domain_kind == "measurement":
-        return "measurement", raw_noun, None
+        return preserving("measurement", ("be", "measure")), raw_noun, None
 
     if domain_kind == "year_duration":
-        return "duration", "years", None
+        return preserving("duration", ("be", "last", "span")), "years", None
 
     if is_fragment and raw_noun:
         return raw_noun, raw_noun, None
@@ -1312,6 +1444,31 @@ def _is_erroneous_reference(masked: str, span: Span) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _disjoined_qualifier_spans(
+    drafts: list[_DraftFact], spans: list[Span], doc: Any
+) -> set[Span]:
+    """Date/place spans that are only alternatives of one another."""
+    found: set[Span] = set()
+    for span in spans:
+        for tok in _tokens_for_span(doc, span):
+            governors = [tok]
+            if tok.dep_ == "pobj":
+                governors.append(tok.head)
+            governors.extend(g.head for g in list(governors) if g.dep_ == "conj")
+            if any(c.dep_ == "cc" and c.lower_ in ("or", "nor") for g in governors for c in g.children):
+                found.add(span)
+    ordered = sorted(spans)
+    for first, second in zip(ordered, ordered[1:]):
+        between = (first[1], second[0])
+        if any(between[0] <= d.span[0] < between[1] for d in drafts):
+            continue
+        if any(t.is_sent_start and between[0] <= t.idx <= second[0] for t in doc):
+            continue
+        if _has_intervening_disjunction(doc, first, second):
+            found.update((first, second))
+    return found
+
+
 def _attach_qualifiers(
     drafts: list[_DraftFact],
     temporals: list[tuple[Span, str, str]],
@@ -1321,6 +1478,22 @@ def _attach_qualifiers(
 ) -> list[tuple[Span, str, str]]:
     """Attach qualifiers to drafts and return the temporals no draft can own."""
     unattached: list[tuple[Span, str, str]] = []
+    alternatives = _disjoined_qualifier_spans(
+        drafts, [t[0] for t in temporals] + [l[0] for l in locations], doc
+    )
+    disjoined_owners: list[_DraftFact] = []
+
+    def note_alternative(span: Span, owner: _DraftFact | None) -> None:
+        if span not in alternatives:
+            return
+        if owner is None:
+            # A fronted alternative qualifies the quantity it introduces.
+            toks = _tokens_for_span(doc, span)
+            end = toks[0].sent.end_char if toks else span[1]
+            following = [d for d in drafts if d.span[0] >= span[1] and d.span[1] <= end]
+            owner = min(following, key=lambda d: d.span[0]) if following else None
+        if owner is not None:
+            disjoined_owners.append(owner)
 
     def owner_for_temporal(t_span: Span) -> _DraftFact | None:
         t_toks = _tokens_for_span(doc, t_span)
@@ -1337,8 +1510,14 @@ def _attach_qualifiers(
             for d in drafts:
                 if t_head in d.token_indices:
                     return d
-        # 2. Nearest preceding draft in the same sentence before any 'and'/'or'.
-        same_sent = [d for d in drafts if d.span[1] <= t_span[0]]
+        # 2. Nearest preceding draft of the same sentence and clause before any
+        # 'and'/'or'; a later clause's fronted temporal never attaches backwards.
+        clause = _owner_clause(clauses, [t.i for t in t_toks])
+        same_sent = [
+            d
+            for d in drafts
+            if d.span[1] <= t_span[0] and (clause is None or d.clause_id == clause.id)
+        ]
         if t_toks:
             sent_start = t_toks[0].sent.start_char
             sent_end = t_toks[0].sent.end_char
@@ -1349,7 +1528,6 @@ def _attach_qualifiers(
             if not _has_intervening_conjunction(doc, chosen.span, t_span) and not _has_intervening_disjunction(doc, chosen.span, t_span):
                 return chosen
         # 3. Fronted temporal: the next draft of the same sentence and clause.
-        clause = _owner_clause(clauses, [t.i for t in t_toks])
         if clause is not None:
             following = [
                 d
@@ -1366,6 +1544,7 @@ def _attach_qualifiers(
 
     for t_span, t_val, t_kind in temporals:
         owner = owner_for_temporal(t_span)
+        note_alternative(t_span, owner)
         if owner is None:
             unattached.append((t_span, t_val, t_kind))
         else:
@@ -1380,23 +1559,34 @@ def _attach_qualifiers(
                 owner = d
                 break
         if owner is None:
-            # Attach to the closest preceding draft in the same sentence with no 'and'/'or'.
+            # Same rule as temporals: closest preceding draft of the clause, else
+            # the draft a fronted location introduces.
             l_toks = _tokens_for_span(doc, l_span)
             if l_toks:
                 sent_start = l_toks[0].sent.start_char
                 sent_end = l_toks[0].sent.end_char
-                preceding = [
+                clause = _owner_clause(clauses, [t.i for t in l_toks])
+                in_clause = [
                     d for d in drafts
-                    if sent_start <= d.span[0] and d.span[1] <= l_span[0]
-                    and d.span[1] <= sent_end
+                    if sent_start <= d.span[0] and d.span[1] <= sent_end
+                    and (clause is None or d.clause_id == clause.id)
                 ]
+                preceding = [d for d in in_clause if d.span[1] <= l_span[0]]
                 if preceding:
                     cand = max(preceding, key=lambda d: d.span[1])
                     if not _has_intervening_conjunction(doc, cand.span, l_span) and not _has_intervening_disjunction(doc, cand.span, l_span):
                         owner = cand
+                following = [d for d in in_clause if d.span[0] >= l_span[1]]
+                if owner is None and clause is not None and following:
+                    cand = min(following, key=lambda d: d.span[0])
+                    if not _has_intervening_conjunction(doc, l_span, cand.span) and not _has_intervening_disjunction(doc, l_span, cand.span):
+                        owner = cand
+        note_alternative(l_span, owner)
         if owner is not None:
             if not any(q.kind == "location" and q.value == l_val for q in owner.qualifiers):
                 owner.qualifiers.append(NumericQualifier("location", l_val, l_span))
+    for draft in disjoined_owners:
+        _abstain_disjoined(draft)
     return unattached
 
 
@@ -1455,6 +1645,20 @@ def _resolve_coordination(drafts: list[_DraftFact], doc: Any) -> None:
         if _has_intervening_disjunction(doc, prev.span, cur.span):
             _abstain_disjoined(prev)
             _abstain_disjoined(cur)
+            # "35, 25 or 20": earlier comma-listed items are alternatives too.
+            j = i - 1
+            while j > 0:
+                before, first = drafts[j - 1], drafts[j]
+                if (
+                    before.sentence_index != first.sentence_index
+                    or before.clause_id != first.clause_id
+                ):
+                    break
+                gap = doc.text[before.span[1] : first.span[0]]
+                if "," not in gap or ";" in gap or re.search(r"\band\b", gap, re.I):
+                    break
+                _abstain_disjoined(before)
+                j -= 1
             continue
         if not _has_intervening_conjunction(doc, prev.span, cur.span):
             continue
@@ -1700,6 +1904,37 @@ def extract_facts_from_parsed(parsed: ParsedText, config: V2Config) -> list[Nume
         canon_unit, domain_kind, raw_noun, _unit_span, extra_quals, unit_uncertain = _unit_after_span(
             masked, cand.span[1], doc
         )
+        # A trailing bound sits either before the unit ("20 or more people") or
+        # after it ("35 people or fewer").
+        bound_span, quantity = cand.span, cand.quantity
+        rule_suffix, raw_kind, bound_conflict = cand.rule_suffix, cand.kind, False
+        bound = _trailing_bound(masked, cand.span[1], cand.value_span, candidates)
+        if bound is not None:
+            canon_unit, domain_kind, raw_noun, _unit_span, extra_quals, unit_uncertain = (
+                _unit_after_span(masked, bound[0], doc)
+            )
+        elif _unit_span is not None:
+            bound = _trailing_bound(masked, _unit_span[1], cand.value_span, candidates)
+        if bound is not None and cand.kind != "year_prep":
+            bound_end, is_upper = bound
+            bound_span = (cand.span[0], bound_end)
+            suffix = "upper_inclusive" if is_upper else "lower_inclusive"
+            value = cand.quantity.upper if is_upper else cand.quantity.lower
+            if cand.kind == "exact" or cand.rule_suffix == suffix:
+                rule_suffix, raw_kind = suffix, "bound"
+                quantity = (
+                    NumericInterval(None, value, False, True)
+                    if is_upper
+                    else NumericInterval(value, None, True, False)
+                )
+            else:
+                quantity = NumericInterval(None, None, vague=True)
+                rule_suffix, raw_kind, bound_conflict = "conflicting_bound", "vague", True
+
+        # "$5 M" or "$5 staff": a trailing unit that contradicts the currency symbol.
+        if cand.currency is not None and canon_unit is not None:
+            if domain_kind != "currency" or canon_unit != cand.currency:
+                canon_unit, domain_kind, unit_uncertain = cand.currency, "ambiguous", True
         # If the quantity itself contains a currency prefix (e.g. "$10 million"), prefer it.
         if cand.currency is not None and canon_unit is None:
             canon_unit = cand.currency
@@ -1733,7 +1968,12 @@ def extract_facts_from_parsed(parsed: ParsedText, config: V2Config) -> list[Nume
         # Bind subject & relation.
         abstain_reason: str | None = None
         is_metric_subject = False
-        if err_ref:
+        if bound_conflict:
+            subject = None
+            relation = None
+            unit = canon_unit
+            abstain_reason = "conflicting_bound"
+        elif err_ref:
             subject = None
             relation = None
             unit = canon_unit
@@ -1744,6 +1984,9 @@ def extract_facts_from_parsed(parsed: ParsedText, config: V2Config) -> list[Nume
             unit = canon_unit
             abstain_reason = "ambiguous_unit" if domain_kind == "ambiguous" else "unknown_unit"
         else:
+            metric_subject = metric_noun_match is not None or (
+                not is_fragment and _clause_subject(clause, doc, None)[1]
+            )
             relation, unit, rel_abstain = _resolve_relation(
                 clause,
                 domain_kind,
@@ -1754,6 +1997,7 @@ def extract_facts_from_parsed(parsed: ParsedText, config: V2Config) -> list[Nume
                 masked,
                 cand.span,
                 is_fragment,
+                metric_subject,
             )
             if is_fragment:
                 # Bare "Founded in 1990" / "Expanded in 1990" stay unbound (subject=None).
@@ -1798,14 +2042,14 @@ def extract_facts_from_parsed(parsed: ParsedText, config: V2Config) -> list[Nume
 
         drafts.append(
             _DraftFact(
-                span=cand.span,
+                span=bound_span,
                 value_span=cand.value_span,
-                quantity=cand.quantity,
+                quantity=quantity,
                 subject=subject,
                 relation=relation,
                 unit=unit,
                 qualifiers=list(extra_quals),
-                rule_suffix=cand.rule_suffix,
+                rule_suffix=rule_suffix,
                 clause_id=clause.id if clause else None,
                 sentence_index=clause.sentence_index if clause else None,
                 token_indices=tuple(sorted(tok_indices)),
@@ -1816,7 +2060,7 @@ def extract_facts_from_parsed(parsed: ParsedText, config: V2Config) -> list[Nume
                 linked_old_span=cand.linked_old_span,
                 is_erroneous_ref=err_ref,
                 is_fragment=is_fragment,
-                raw_kind=cand.kind,
+                raw_kind=raw_kind,
                 is_metric_subject=is_metric_subject,
             )
         )

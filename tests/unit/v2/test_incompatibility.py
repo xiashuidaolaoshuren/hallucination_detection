@@ -1236,3 +1236,44 @@ def test_direct_denial_or_sole_signer_requires_qualifying_nli_and_low_grounding_
     assert decision.verdict is Verdict.CONTRADICTED
     assert decision.contradicting_evidence == ("p1",)
     assert ReasonCode.DIRECT_CONTRADICTION in decision.reason_codes
+
+
+# ---------------------------------------------------------------------------
+# Round 2 review findings: named participants in numeric proofs
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("claim", "passage"),
+    [
+        ("Vale paid Ada $5 million.", "Vale paid Ben $7 million."),
+        ("Vale paid Acme $5 million.", "Vale paid Beta $8 million."),
+        ("Vale paid Ada $5 million.", "Vale paid $7 million."),
+        ("Vale paid Ada $5 million.", "Vale paid her $7 million."),
+        ("Vale paid $5 million for Project Alpha.", "Vale paid $7 million for Project Beta."),
+    ],
+)
+def test_numeric_mismatch_with_other_participants_is_unproven(
+    nlp, v2_config, claim, passage
+) -> None:
+    _assert_unproven(_find(nlp, v2_config, claim, passage))
+
+
+@pytest.mark.parametrize(
+    ("claim", "passage"),
+    [
+        ("Vale paid Ada $5 million.", "Vale paid Ada $7 million."),
+        ("Vale weighs 10kg.", "Vale weighs 5-7kg."),
+    ],
+)
+def test_numeric_mismatch_with_same_participants_still_proves(
+    nlp, v2_config, claim, passage
+) -> None:
+    assert _find(nlp, v2_config, claim, passage).proven
+
+
+def test_numeric_proof_carries_the_participant_alias_span(nlp, v2_config) -> None:
+    passage = "Ada Lin, also known as Ada, is a vendor. Vale paid Ada Lin $7 million."
+    result = _find(nlp, v2_config, "Vale paid Ada $5 million.", passage)
+    assert result.proven
+    assert any(end <= passage.index("is a vendor") for _, end in result.passage_spans)

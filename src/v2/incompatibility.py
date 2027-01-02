@@ -1337,34 +1337,72 @@ def _clauses_owning_span(ctx: _ParsedContext, span: Span) -> list[Clause]:
     return owners
 
 
-def _numeric_context_ok(ctx: _ParsedContext, span: Span) -> bool:
+def _numeric_context_ok(ctx: _ParsedContext, span: Span) -> Clause | None:
+    """Return the single clause asserting ``span``, or ``None`` if it cannot prove."""
     owners = _clauses_owning_span(ctx, span)
     if len(owners) != 1:
-        return False
+        return None
     clause = owners[0]
     if _in_clause_disjunction(ctx, clause):
-        return False
+        return None
     if clause.factuality != "asserted":
-        return False
+        return None
     if clause.relation not in {"root", "conj"}:
-        return False
+        return None
     if not _sentence_is_clean(ctx, clause.sentence_index):
-        return False
+        return None
     if not _clause_modality_free(ctx, clause):
-        return False
+        return None
     if any(cue.kind == "negation" for cue in clause.cues):
-        return False
+        return None
     if not _handles_shared_scope(ctx, clause):
-        return False
+        return None
     if clause.relation == "conj":
         if not _conj_connector_ok(ctx, clause):
-            return False
+            return None
         parent = ctx.clauses_by_id.get(clause.parent) if clause.parent is not None else None
         if parent is None:
-            return False
+            return None
         if parent.factuality != "asserted":
-            return False
-    return True
+            return None
+    return clause
+
+
+def _non_subject_numeric_roles(
+    clause: Clause,
+    fact: NumericFact,
+    aliases: dict[str, AliasLink],
+    ambiguous_keys: Collection[str],
+    *,
+    is_passage: bool,
+) -> tuple[_FrameRole, ...] | None:
+    """Named participants besides the fact's subject; ``None`` if one is unidentifiable."""
+    subject = _normalize_text(fact.subject or "")
+    unit = (fact.unit or "").casefold()
+    found: list[_FrameRole] = []
+    for role in clause.roles:
+        if role.slot.endswith("/alias"):
+            continue
+        key = _normalize_text(role.key)
+        if key == subject:
+            continue
+        if is_passage:
+            link, back = aliases.get(role.key), aliases.get(subject)
+            if (link is not None and link.other == subject) or (
+                back is not None and back.other == role.key
+            ):
+                continue
+        # spaCy can tag a unit symbol ("kg") as a proper noun; it is not a participant.
+        if (
+            fact.span[0] <= role.span[0] <= fact.span[1] + 1
+            and role.key.casefold().rstrip(".") == unit
+        ):
+            continue
+        if role.kind == "pronoun" or role.ambiguity is not None or role.key in ambiguous_keys:
+            return None
+        if role.kind == "named":
+            found.append(_FrameRole(role, role))
+    return tuple(found)
 
 
 def _format_interval(interval: Any) -> str:
@@ -1424,6 +1462,9 @@ def _numeric_proofs(
     claim_ctx: _ParsedContext,
     passage_ctx: _ParsedContext,
     numeric: Numeric,
+    aliases: dict[str, AliasLink],
+    passage_text: str,
+    ambiguous_keys: Collection[str],
 ) -> list[_Proof]:
     if numeric.state is not NumericState.MISMATCH:
         return []
@@ -1466,10 +1507,24 @@ def _numeric_proofs(
         )
         if claim_qualifiers != passage_qualifiers:
             continue
-        if not _numeric_context_ok(claim_ctx, claim_fact.span):
+        claim_clause = _numeric_context_ok(claim_ctx, claim_fact.span)
+        passage_clause = _numeric_context_ok(passage_ctx, matched.span)
+        if claim_clause is None or passage_clause is None:
             continue
-        if not _numeric_context_ok(passage_ctx, matched.span):
+        claim_others = _non_subject_numeric_roles(
+            claim_clause, claim_fact, aliases, ambiguous_keys, is_passage=False
+        )
+        passage_others = _non_subject_numeric_roles(
+            passage_clause, matched, aliases, ambiguous_keys, is_passage=True
+        )
+        if claim_others is None or passage_others is None:
             continue
+        pairing = _match_role_lists(
+            claim_others, passage_others, aliases, passage_text, ambiguous_keys
+        )
+        if pairing is None:
+            continue
+        link_spans = {link_span for _, _, _, link_span in pairing if link_span is not None}
 
         claim_spans = tuple(
             sorted(
@@ -1484,6 +1539,7 @@ def _numeric_proofs(
                 {
                     matched.span,
                     *(q.span for q in matched.qualifiers if q.span is not None),
+                    *link_spans,
                 }
             )
         )
@@ -1574,7 +1630,9 @@ def find_incompatibility(
     proofs.extend(
         _exclusive_proofs(claim_frames, passage_frames, aliases, passage_text, ambiguous)
     )
-    proofs.extend(_numeric_proofs(claim_ctx, passage_ctx, numeric))
+    proofs.extend(
+        _numeric_proofs(claim_ctx, passage_ctx, numeric, aliases, passage_text, ambiguous)
+    )
 
     if not proofs:
         return Incompatibility(False, None, (), (), UNPROVEN_REASON)
