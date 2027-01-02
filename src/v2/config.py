@@ -20,9 +20,21 @@ REQUIRED_RULE_VERSIONS = (
     "incompatibility",
 )
 
-_SECTION_KEYS = frozenset({"version", "thresholds", "weights", "rule_versions"})
+_SECTION_KEYS = frozenset(
+    {
+        "version",
+        "thresholds",
+        "weights",
+        "lexical_min_token_length",
+        "rule_versions",
+        "nli",
+    }
+)
 _THRESHOLD_KEYS = frozenset({"entailment", "contradiction", "grounding", "neutral"})
 _WEIGHT_KEYS = frozenset({"entity", "numeric", "lexical"})
+_NLI_KEYS = frozenset(
+    {"sum_tolerance", "batch_size", "pair_retries", "max_length", "reverse"}
+)
 
 
 class ConfigError(ValueError):
@@ -71,7 +83,13 @@ class V2Config:
     entity_weight: float
     numeric_weight: float
     lexical_weight: float
+    lexical_min_token_length: int
     rule_versions: Mapping[str, str]
+    nli_sum_tolerance: float
+    nli_batch_size: int
+    nli_pair_retries: int
+    nli_max_length: int
+    nli_reverse: bool
 
     def __post_init__(self) -> None:
         _nonempty(self.version, "verification_v2.version")
@@ -88,6 +106,10 @@ class V2Config:
             object.__setattr__(self, field, _unit(getattr(self, field), field))
         if self.entity_weight + self.numeric_weight + self.lexical_weight == 0.0:
             raise ConfigError("verification_v2.weights cannot all be zero")
+        if type(self.lexical_min_token_length) is not int or self.lexical_min_token_length < 1:
+            raise ConfigError(
+                "verification_v2.lexical_min_token_length must be a positive integer"
+            )
 
         versions = _mapping(self.rule_versions, "verification_v2.rule_versions")
         normalized: dict[str, str] = {}
@@ -101,6 +123,30 @@ class V2Config:
                 "verification_v2.rule_versions is missing: " + ", ".join(missing)
             )
         object.__setattr__(self, "rule_versions", MappingProxyType(normalized))
+
+        if isinstance(self.nli_sum_tolerance, bool) or not isinstance(
+            self.nli_sum_tolerance, (int, float)
+        ):
+            raise ConfigError("verification_v2.nli.nli_sum_tolerance must be a finite number")
+        tol = float(self.nli_sum_tolerance)
+        if not math.isfinite(tol) or not 0.0 < tol < 1.0:
+            raise ConfigError(
+                "verification_v2.nli.nli_sum_tolerance must be finite and strictly between 0 and 1"
+            )
+        object.__setattr__(self, "nli_sum_tolerance", tol)
+
+        if type(self.nli_batch_size) is not int or self.nli_batch_size < 1:
+            raise ConfigError("verification_v2.nli.nli_batch_size must be a positive integer")
+        if type(self.nli_pair_retries) is not int or self.nli_pair_retries < 0:
+            raise ConfigError(
+                "verification_v2.nli.nli_pair_retries must be a non-negative integer"
+            )
+        if type(self.nli_max_length) is not int or not 1 <= self.nli_max_length <= 512:
+            raise ConfigError(
+                "verification_v2.nli.nli_max_length must be an integer between 1 and 512"
+            )
+        if type(self.nli_reverse) is not bool:
+            raise ConfigError("verification_v2.nli.nli_reverse must be a boolean")
 
 
 def load_v2_config(path: str | Path = "config.yaml") -> V2Config:
@@ -122,6 +168,8 @@ def load_v2_config(path: str | Path = "config.yaml") -> V2Config:
     weights = _mapping(section["weights"], "verification_v2.weights")
     _exact_keys(weights, _WEIGHT_KEYS, "verification_v2.weights")
     rule_versions = _mapping(section["rule_versions"], "verification_v2.rule_versions")
+    nli = _mapping(section["nli"], "verification_v2.nli")
+    _exact_keys(nli, _NLI_KEYS, "verification_v2.nli")
 
     return V2Config(
         version=section["version"],
@@ -132,5 +180,11 @@ def load_v2_config(path: str | Path = "config.yaml") -> V2Config:
         entity_weight=weights["entity"],
         numeric_weight=weights["numeric"],
         lexical_weight=weights["lexical"],
+        lexical_min_token_length=section["lexical_min_token_length"],
         rule_versions=rule_versions,
+        nli_sum_tolerance=nli["sum_tolerance"],
+        nli_batch_size=nli["batch_size"],
+        nli_pair_retries=nli["pair_retries"],
+        nli_max_length=nli["max_length"],
+        nli_reverse=nli["reverse"],
     )

@@ -50,10 +50,10 @@ All new paths are provisional.
 | T1 | `config.yaml`, `pytest.ini`, `.gitignore` | modify | `verification_v2` section, `hd` marker, `!tests/fixtures/v2/*.json` |
 | T2a, T2b | `src/v2/fusion.py` | create | T2a: pool, votes, verdicts, reasons; T2b: independent control |
 | T3 | `src/v2/numeric_compare.py` | create | Fact comparison, units, coverage, precedence |
-| T4 | `src/v2/{parsing,identity,grounding}.py` | create | Role binding, identity resolution, grounding |
+| T4 | `src/v2/{parsing,identity,grounding}.py`, `src/v2/config.py`, `config.yaml` (`verification_v2` only) | create / modify | Role binding, identity resolution, grounding; expose `verification_v2.lexical_min_token_length` |
 | T5 | `src/v2/numeric_extract.py` | create | Parse-based fact extraction and binding |
 | T6 | `src/v2/incompatibility.py` | create | Aligned refutation |
-| T7 | `src/v2/{observe,nli,cache}.py` | create | Measurement boundary, strict NLI, reuse rules |
+| T7 | `src/v2/{observe,nli,cache}.py`, `src/v2/config.py`, `config.yaml` (`verification_v2` only) | create / modify | Measurement boundary, strict NLI, reuse rules; expose `verification_v2.nli` settings |
 | T8a | `src/v2/prepare_claims.py` | create | Claims, answer spans, effective hypotheses |
 | T8b | `src/v2/prepare_passages.py` | create | Splitting, lineage, repeated spans |
 | T8c | `src/v2/freeze.py`, `scripts/v2_freeze_dataset.py` | create | `prepare_sample`, source groups, splits, frozen files |
@@ -142,7 +142,7 @@ All new paths are provisional.
 
 #### T3 — Numeric comparison over bound facts
 
-- [ ] **Do:** Compare claim facts with passage facts: alignment, directional interval logic, exact unit conversion, competing values, local replacement, coverage and overall state.
+- [x] **Do:** Compare claim facts with passage facts: alignment, directional interval logic, exact unit conversion, competing values, local replacement, coverage and overall state.
 - **Consumes:** `NumericFact`.
 - **Produces:** `compare_facts(claim_facts, passage_facts, config) -> Numeric`
 - **Acceptance:** §§9.3–9.7, with a small versioned conversion list including 1 international mile = 1.609344 km. Unaligned, vague or unknown-unit cases are `Unresolved`. HD-030–034, 045, and the comparison rows of §9.8.
@@ -153,9 +153,9 @@ All new paths are provisional.
 
 #### T4 — Role binding, essential identity and grounding
 
-- [ ] **Do:** Bind every asserted participant role in a claim, resolve each against one passage, and compute applicable-feature grounding.
+- [x] **Do:** Bind every asserted participant role in a claim, resolve each against one passage, and compute applicable-feature grounding.
 - **Consumes:** T1 types; the V1 lexical-overlap algorithm.
-- **Produces:** `resolve_identity(claim_text, passage_text, nlp, config) -> Identity`; `compute_grounding(claim_text, passage_text, identity, numeric, config) -> Grounding`; a clause and role parse helper that T5 and T6 reuse.
+- **Produces:** `resolve_identity(claim_text, passage_text, nlp, config) -> Identity`; `compute_grounding(claim_text, passage_text, identity, numeric, config) -> Grounding`; a clause and role parse helper that T5 and T6 reuse; required `verification_v2.lexical_min_token_length` (initially `2`, positive non-bool int) in `config.yaml` and `V2Config`.
 - **Acceptance:** §§8.2–8.4. Only original claim text is bound. Aliases are established only by unambiguous links inside the passage. No applicable features gives `score=None`; no overlap between usable tokens gives measured `0.0`. Parser exceptions propagate to the caller. HD-006, 039–041, 050, and every row of the §8.3 table.
 - **Compatibility:** Lexical overlap equals V1's value on a shared set of pairs (parity test, skipped without the full environment).
 - **Blocked by:** T1
@@ -165,7 +165,7 @@ All new paths are provisional.
 
 #### T5 — Numeric fact extraction and binding
 
-- [ ] **Do:** Extract bound numeric facts from claims and passages with versioned patterns, including qualifiers, coordination, relation equivalents and explicit same-passage corrections.
+- [x] **Do:** Extract bound numeric facts from claims and passages with versioned patterns, including qualifiers, coordination, relation equivalents and explicit same-passage corrections.
 - **Consumes:** T4 parse helper; T1 `NumericFact`; T3 comparison.
 - **Produces:** `extract_facts(text, nlp, config) -> list[NumericFact]`, with the matching rule recorded on each fact.
 - **Acceptance:** §§9.2, 9.3, 9.6, 9.8. A quantity that cannot be parsed reliably never becomes `NOT_APPLICABLE`. Claim subjects come only from the original text. Every row of §9.8 passes end to end through T3. HD-007, 009, 028, 029, 042, 046, 047.
@@ -176,7 +176,7 @@ All new paths are provisional.
 
 #### T6 — Aligned refutation
 
-- [ ] **Do:** Decide whether a passage is demonstrably incompatible with a necessary part of the claim, independently of NLI scores.
+- [x] **Do:** Decide whether a passage is demonstrably incompatible with a necessary part of the claim, independently of NLI scores.
 - **Consumes:** T4 roles, T5 facts, T3 comparison.
 - **Produces:** `find_incompatibility(claim_text, passage_text, parse, numeric, config) -> Incompatibility`
 - **Acceptance:** §10.4: direct denial, mutually exclusive alternative, or incompatible quantity for the same fact, aligned on event and scope. Unclear alignment returns `proven=False`. A numeric mismatch alone never yields a contradiction verdict without qualifying NLI. HD-043, 044 and the four Ada Lin rows.
@@ -187,13 +187,14 @@ All new paths are provisional.
 
 #### T7 — Observation assembly, strict NLI and reuse
 
-- [ ] **Do:** Run all measurements per claim–passage pair, record attempts and failures at the boundary, validate NLI distributions, and cache raw scores with compatibility keys.
-- **Consumes:** T3–T6 functions.
+- [x] **Do:** Run all measurements per claim–passage pair, record attempts and failures at the boundary, validate NLI distributions, and cache raw scores with compatibility keys.
+- **Consumes:** T1, T2b, T3–T6 functions.
 - **Produces:**
-  - `NliScorer` protocol: `score(premises: list[str], hypotheses: list[str]) -> list[NliScores]`, raising on failure.
+  - `NliScorer` protocol: `score(premises: list[str], hypotheses: list[str]) -> list[NliScores]`, raising on failure, with immutable `NliCompatibility` metadata for cache reuse.
   - Colab implementation in `src/v2/nli.py` using the V1 detector's model, tokenizer and label mapping, never `detect()` or `detect_batch()`, and never truncating.
-  - `build_observations(claim, passages, scorer, config, cache=None) -> list[PassageObservation]`
-  - A cache keyed on request or sample, knowledge-base version, exact strings, direction, model and tokenizer revision, label mapping, preprocessing and inference settings (§15.4).
+  - `build_observations(claim, passages, scorer, config, cache=None, *, nlp=None) -> list[PassageObservation]` and `verify_claim(claim, passages, scorer, config, cache=None, *, nlp=None) -> tuple[list[PassageObservation], V2Decision, V2Decision]`.
+  - A scoped cache (`src/v2/cache.py`) keyed on request or sample, `answer_id`, knowledge-base version, exact strings, direction, model and tokenizer revision, label mapping, preprocessing and inference settings (§15.4), with JSONL export/import and public key/lookup for T9a/T10a.
+  - Required `verification_v2.nli` section (`sum_tolerance: 0.0001`, `batch_size: 32`, `pair_retries: 1`, `max_length: 512`, `reverse: true`) in `config.yaml` and mirrored validated `V2Config` fields, keeping V1 untouched.
 - **Acceptance:** §14. A batch error followed by a successful exact-pair retry is `recovered` with history kept. Non-finite, out-of-range or unnormalized outputs are `failed`. A genuine `(0.33, 0.34, 0.33)` is accepted. A cache entry without success provenance is ignored. HD-012, 023, 051–053, 056.
 - **Blocked by:** T3, T4, T5, T6
 - **TDD suitable:** partial
@@ -444,3 +445,5 @@ These tasks need people and Colab time that code cannot supply: two independent 
 | 2026-12-30 | T1: embed the frozen claim and passage on each observation; retain derived IDs for §7.4 replay and T2a text checks. User selected this contract. | Material |
 | 2026-12-31 | T1/T2a/T2b review: retain per-fact competing spans (schema v2.1), compare outcomes for missing verdicts, pass optional diagnostics through both modes, and clarify passage vs decision reasons. HD-015 remains T8b. | Material |
 | 2026-12-31 | T1 Standards cleanup: split `types.py` into `_validation`, `enums`, `evidence`, `observations`, and `decisions` with `types.py` as a compatibility facade; add `ComparisonConfiguration` and `DiagnosticStatus` enums; remove `FactResult` PascalCase aliases and `ComparisonRecord` forwarding properties; deduplicate evidence-location, config, and finite-float checks. JSON schema `v2.1` unchanged. | Material |
+| 2027-01-02 | T1/T4: expose and validate V2 lexical minimum token length (`verification_v2.lexical_min_token_length`, initially `2` for V1 parity); keep V1 unchanged. | Material |
+| 2027-01-02 | T1/T7: centralize strict NLI validation, batching/retry, token window and reverse settings under `verification_v2.nli`; specify scoped compatible raw-score reuse and one-call dual V2 verification; preserve V1 and observation schema. | Material |
