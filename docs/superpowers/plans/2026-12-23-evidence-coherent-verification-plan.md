@@ -153,7 +153,7 @@ All new paths are provisional.
 
 #### T4 — Role binding, essential identity and grounding
 
-- [ ] **Do:** Bind every asserted participant role in a claim, resolve each against one passage, and compute applicable-feature grounding.
+- [x] **Do:** Bind every asserted participant role in a claim, resolve each against one passage, and compute applicable-feature grounding.
 - **Consumes:** T1 types; the V1 lexical-overlap algorithm.
 - **Produces:** `resolve_identity(claim_text, passage_text, nlp, config) -> Identity`; `compute_grounding(claim_text, passage_text, identity, numeric, config) -> Grounding`; a clause and role parse helper that T5 and T6 reuse; required `verification_v2.lexical_min_token_length` (initially `2`, positive non-bool int) in `config.yaml` and `V2Config`.
 - **Acceptance:** §§8.2–8.4. Only original claim text is bound. Aliases are established only by unambiguous links inside the passage. No applicable features gives `score=None`; no overlap between usable tokens gives measured `0.0`. Parser exceptions propagate to the caller. HD-006, 039–041, 050, and every row of the §8.3 table.
