@@ -1782,3 +1782,66 @@ def test_round2_counterexamples_are_insufficient_end_to_end(
     )
 
     assert decision.verdict is Verdict.INSUFFICIENT_EVIDENCE
+
+
+def test_identity_and_quantity_cannot_come_from_different_participants(v2_config, nlp) -> None:
+    (obs,), coherent, _ = verify_claim(
+        make_claim("Vale paid Ada $5 million in 2020."),
+        [
+            make_passage(
+                "p1",
+                "Vale paid Ada $7 million in 2019. Vale paid Ben $5 million in 2020.",
+            )
+        ],
+        FakeScorer(),
+        v2_config,
+        nlp=nlp,
+    )
+
+    assert obs.numeric.value.state is NumericState.UNRESOLVED
+    assert coherent.verdict is not Verdict.SUPPORTED
+
+
+@pytest.mark.parametrize(
+    ("claim_text", "passage_text"),
+    [
+        (
+            "Vale paid Ada $5 million.",
+            "Ada Lin, also known as Ada, is a vendor. Vale paid Ada Lin $5 million.",
+        ),
+        (
+            "Vale paid Ada Lin $5 million.",
+            "Ada Lin, also known as Ada, is a vendor. Vale paid Ada $5 million.",
+        ),
+        (
+            "Ada Lin, also known as Ada, is a vendor. Vale paid Ada $5 million.",
+            "Vale paid Ada $5 million.",
+        ),
+    ],
+)
+def test_alias_linked_recipient_still_matches(v2_config, nlp, claim_text, passage_text) -> None:
+    (obs,), _, _ = verify_claim(
+        make_claim(claim_text),
+        [make_passage("p1", passage_text)],
+        FakeScorer(),
+        v2_config,
+        nlp=nlp,
+    )
+
+    assert obs.numeric.value.state is NumericState.MATCH
+
+
+def test_competing_referent_recipient_is_unbound(v2_config, nlp) -> None:
+    passage = (
+        "Ada Lin, also known as Ada, is a vendor. Ada Ray, also known as Ada, is a buyer. "
+        "Vale paid Ada $5 million."
+    )
+    (obs,), _, _ = verify_claim(
+        make_claim("Vale paid Ada $5 million."),
+        [make_passage("p1", passage)],
+        FakeScorer(),
+        v2_config,
+        nlp=nlp,
+    )
+
+    assert obs.numeric.value.state is NumericState.UNRESOLVED

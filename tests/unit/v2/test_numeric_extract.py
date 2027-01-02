@@ -1061,3 +1061,159 @@ def test_prefix_modifier_of_a_later_number_is_not_a_trailing_bound(nlp, text) ->
 def test_trailing_bound_conflicting_with_a_prefix_bound_abstains(nlp) -> None:
     (fact,) = _extract(nlp, "Vale employed at most 35 people or more.")
     assert fact.subject is None and fact.relation is None
+
+
+@pytest.mark.parametrize(
+    "claim, passage, state",
+    [
+        ("Vale employed 15 people.", "Vale employed 10 to 20 people.", NumericState.UNRESOLVED),
+        ("Vale employed 20 people.", "Vale employed 10 to 20 people.", NumericState.UNRESOLVED),
+        ("Vale employed 25 people.", "Vale employed 10 to 20 people.", NumericState.MISMATCH),
+        ("Vale employed 10 to 20 people.", "Vale employed 15 people.", NumericState.MATCH),
+        ("Vale's revenue rose 7%.", "Vale's revenue rose 5% to 10%.", NumericState.UNRESOLVED),
+    ],
+)
+def test_bare_x_to_y_is_a_closed_range(nlp, claim, passage, state) -> None:
+    assert _compare(nlp, claim, passage).state is state
+
+
+def test_bare_range_inherits_the_trailing_scale(nlp) -> None:
+    (fact,) = _extract(nlp, "Vale paid $5 to $10 million.")
+    assert fact.quantity == NumericInterval(
+        Decimal("5000000"), Decimal("10000000"), True, True
+    )
+
+
+def test_from_change_transition_is_not_a_bare_range(nlp) -> None:
+    facts = _extract(nlp, "Vale's margin rose from 5% to 10%.")
+    assert [f.quantity for f in facts] == [
+        NumericInterval.exact(Decimal("5")),
+        NumericInterval.exact(Decimal("10")),
+    ]
+
+
+@pytest.mark.parametrize(
+    "claim_money, passage_money",
+    [
+        ("HK$5 million", "US$5 million"),
+        ("HK$5 million", "$5 million"),
+        ("C$5 million", "A$5 million"),
+        ("NZ$5 million", "$5 million"),
+        ("XY$5 million", "$5 million"),
+    ],
+)
+def test_prefixed_dollars_never_match_another_currency(nlp, claim_money, passage_money) -> None:
+    for first, second in ((claim_money, passage_money), (passage_money, claim_money)):
+        result = _compare(nlp, f"Vale paid {first}.", f"Vale paid {second}.")
+        assert result.state is NumericState.UNRESOLVED
+
+
+@pytest.mark.parametrize(
+    "money, unit",
+    [
+        ("US$5 million", "usd"),
+        ("HK$5 million", "hkd"),
+        ("CA$5 million", "cad"),
+        ("AU$5 million", "aud"),
+        ("SG$5 million", "sgd"),
+        ("NT$5 million", "twd"),
+        ("MX$5 million", "mxn"),
+        ("R$5 million", "brl"),
+    ],
+)
+def test_dollar_prefix_names_the_currency(nlp, money, unit) -> None:
+    (fact,) = _extract(nlp, f"Vale paid {money}.")
+    assert fact.unit == unit
+    assert fact.quantity == NumericInterval.exact(Decimal("5000000"))
+
+
+def test_us_dollar_prefix_matches_plain_dollar(nlp) -> None:
+    result = _compare(nlp, "Vale paid US$5 million.", "Vale paid $5 million.")
+    assert result.state is NumericState.MATCH
+
+
+@pytest.mark.parametrize(
+    "text, participant",
+    [
+        ("Vale paid Ada $5 million.", "ada"),
+        ("Vale paid $5 million to Ada.", "ada"),
+        ("Vale acquired Beta for $5 million.", "beta"),
+    ],
+)
+def test_named_participant_qualifies_the_fact(nlp, text, participant) -> None:
+    (fact,) = _extract(nlp, text)
+    assert ("participant", participant) in _quals(fact)
+    assert fact.subject == "vale"
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["Vale weighed 5 kg.", "Vale employed 20 people in Oslo.", "Vale paid HK$5 million."],
+)
+def test_units_locations_and_currencies_are_not_participants(nlp, text) -> None:
+    (fact,) = _extract(nlp, text)
+    assert "participant" not in {kind for kind, _ in _quals(fact)}
+
+
+def test_pronoun_participant_leaves_the_fact_unbound(nlp) -> None:
+    (fact,) = _extract(nlp, "Vale paid him $5 million.")
+    assert fact.subject is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Vale employed 20 people in 2019 and 2020.",
+        "Vale employed 20 people during 2019 and 2020.",
+        "Vale employed 20 people in 2019, 2020, and 2021.",
+    ],
+)
+def test_coordinated_years_are_temporal_not_headcount(nlp, text) -> None:
+    (fact,) = _extract(nlp, text)
+    assert fact.quantity == NumericInterval.exact(Decimal("20"))
+    assert {kind for kind, _ in _quals(fact)} == {"temporal"}
+    result = _compare(nlp, "Vale employed 2020 people.", text)
+    assert result.state is NumericState.UNRESOLVED
+
+
+def test_year_like_count_with_its_own_date_is_still_a_quantity(nlp) -> None:
+    facts = _extract(nlp, "Vale employed 20 people in 2019 and 2000 in 2021.")
+    assert [f.quantity for f in facts] == [
+        NumericInterval.exact(Decimal("20")),
+        NumericInterval.exact(Decimal("2000")),
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Vale employed 20 people from 2019 to 2020.",
+        "Vale employed 20 people between 2019 and 2020.",
+        "Vale employed 20 people during 2019–2020.",
+        "Vale employed 20 people, 2019-2020.",
+        "From 2019 to 2020, Vale employed 20 people.",
+    ],
+)
+def test_year_range_qualifies_the_quantity(nlp, text) -> None:
+    (fact,) = _extract(nlp, text)
+    assert fact.quantity == NumericInterval.exact(Decimal("20"))
+    assert "temporal" in {kind for kind, _ in _quals(fact)}
+    result = _compare(nlp, "Vale employed 35 people.", text)
+    assert result.state is NumericState.UNRESOLVED
+
+
+def test_year_range_without_another_quantity_is_retained_unresolved(nlp) -> None:
+    (fact,) = _extract(nlp, "Vale operated from 2019 to 2020.")
+    assert fact.subject is None and fact.quantity.vague
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Vale employed from 2000 to 2100 people.",
+        "Vale employed 2000-2100 people.",
+    ],
+)
+def test_year_like_range_with_a_unit_stays_a_quantity(nlp, text) -> None:
+    (fact,) = _extract(nlp, text)
+    assert fact.quantity == NumericInterval(Decimal("2000"), Decimal("2100"), True, True)

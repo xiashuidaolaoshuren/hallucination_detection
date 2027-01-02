@@ -115,12 +115,17 @@ def _project_passage_facts(
 ) -> list[NumericFact]:
     """Keep literal passage facts and add direct one-hop alias copies for bound claim subjects.
 
-    A subject with competing referents in this passage is unbound, not dropped.
+    A subject or participant with competing referents in this passage is unbound,
+    not dropped. Participant aliases are projected by extraction itself.
     """
 
     passage_facts = [
         replace(fact, subject=None)
-        if fact.subject is not None and _normalize_subject(fact.subject) in ambiguous_keys
+        if (fact.subject is not None and _normalize_subject(fact.subject) in ambiguous_keys)
+        or any(
+            q.kind == "participant" and _normalize_subject(q.value) in ambiguous_keys
+            for q in fact.qualifiers
+        )
         else fact
         for fact in passage_facts
     ]
@@ -553,7 +558,9 @@ def build_observations(
     claim_extract_exc: BaseException | None = None
     if claim_parsed is not None:
         try:
-            claim_facts = extract_facts_from_parsed(claim_parsed, config)
+            claim_facts = extract_facts_from_parsed(
+                claim_parsed, config, alias_participants=False
+            )
         except Exception as exc:
             claim_extract_exc = exc
 

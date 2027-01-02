@@ -10,6 +10,7 @@ same length) so citation numbers and labels never become numeric facts.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 import re
@@ -19,7 +20,14 @@ from ._validation import Span
 from .config import ConfigError, V2Config
 from .numeric_compare import _resolve_unit, _scale_decimal
 from .observations import NumericFact, NumericInterval, NumericQualifier
-from .parsing import Clause, ParsedText, Role, parse_text
+from .parsing import (
+    AliasLink,
+    Clause,
+    ParsedText,
+    Role,
+    parse_text,
+    passage_aliases,
+)
 
 
 NUMERIC_EXTRACTION_VERSION = "v1"
@@ -239,6 +247,11 @@ _SINGLE_ALLOWED_UNITS: dict[str, str] = {
 }
 
 _CURRENCY_SYMBOL_MAP = {"$": "usd", "€": "eur", "£": "gbp"}
+# Any other "XX$" prefix keeps its own code, so it never equals "usd".
+_DOLLAR_PREFIX_MAP = {
+    "US": "usd", "HK": "hkd", "C": "cad", "CA": "cad", "CAD": "cad", "NZ": "nzd",
+    "AU": "aud", "A": "aud", "S": "sgd", "SG": "sgd", "NT": "twd", "MX": "mxn", "R": "brl",
+}
 _SCALE_MAP: dict[str, Decimal] = {
     "thousand": Decimal("1000"),
     "million": Decimal("1000000"),
@@ -285,7 +298,7 @@ _HYPH_CARDINAL = rf"(?:{_TENS_ALT})(?:-(?:one|two|three|four|five|six|seven|eigh
 _UNDER_100 = rf"(?:{_HYPH_CARDINAL}|{_ONES_ALT})"
 _ENGLISH_CARDINAL = rf"(?:{_UNDER_100}\s+hundred(?:\s+(?:and\s+)?{_UNDER_100})?|{_UNDER_100})"
 _SCALE_RE = r"(?:\s+(?:thousand|million|billion)\b)?"
-_CURRENCY_RE = r"[$€£]"
+_CURRENCY_RE = r"(?:(?<![A-Za-z])(?-i:[A-Z]{1,3})\$|[$€£])"
 
 # Matches malformed OR valid comma-grouped numbers, decimals, or English cardinals.
 _DIGIT_CORE = r"(?:\d+(?:,\d+)+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)"
@@ -320,6 +333,19 @@ _YEAR_PREP_RE = re.compile(
     re.I,
 )
 _ALTERNATIVE_YEAR_RE = re.compile(rf"\s+(?:or|nor)\s+(?P<yr>{_YEAR_NUM})(?!\w)", re.I)
+_YEAR_RANGE_RE = re.compile(
+    rf"(?<![\w$€£.,])(?:from\s+(?P<f1>{_YEAR_NUM})\s+to\s+(?P<f2>{_YEAR_NUM})"
+    rf"|between\s+(?P<b1>{_YEAR_NUM})\s+and\s+(?P<b2>{_YEAR_NUM})"
+    rf"|(?P<d1>{_YEAR_NUM})\s*[\u2013\u2014-]\s*(?P<d2>{_YEAR_NUM}))(?![\w%]|[.,]\d)",
+    re.I,
+)
+_YEAR_RANGE_LEAD_RE = re.compile(
+    r"\b(?:in|during|over|for|from)\s+(?:the\s+)?(?:(?:years?|period)\s+)?$", re.I
+)
+# "2019 and 2020", "2019, 2020, and 2021": the list must close with "and".
+_COORDINATED_YEARS_RE = re.compile(
+    rf"(?:\s*,\s*{_YEAR_NUM}(?!\w))*\s*,?\s+and\s+{_YEAR_NUM}(?![\w%]|[.,]\d)", re.I
+)
 _DECADE_RE = re.compile(
     rf"{_DATE_LEAD}(?<!\w)(?P<decade>(?:1[5-9]\d|20\d|21\d)0['’]?s)(?!\w)",
     re.I,
@@ -336,6 +362,14 @@ _FROM_TO_RANGE_RE = re.compile(
     rf"\bfrom\s+(?P<lo>{_NUM_ATOM_SIMPLE})\s+to\s+(?P<hi>{_NUM_ATOM_SIMPLE})",
     re.I,
 )
+_BARE_TO_RANGE_RE = re.compile(
+    rf"(?<![\w.,])(?P<lo>{_NUM_ATOM_SIMPLE})\s+to\s+(?P<hi>{_NUM_ATOM_SIMPLE})(?![\d_])",
+    re.I,
+)
+# "from 5 to 10" and "revised 5 to 10" state transitions, not closed ranges.
+_TRANSITION_LEAD_RE = re.compile(
+    r"\b(?:from|revised|corrected|updated|amended)\b[^\d.;]{0,20}$", re.I
+)
 _DASH_RANGE_RE = re.compile(
     rf"(?<!\w)(?P<lo>{_NUM_ATOM_SIMPLE})\s*[\u2013\u2014-]\s*(?P<hi>{_NUM_ATOM_SIMPLE})(?![\d_])",
     re.I,
@@ -350,7 +384,8 @@ _MODIFIED_NUM_RE = re.compile(
     rf"|at\s+most|no\s+more\s+than|up\s+to|(?:a\s+)?maximum\s+of"
     rf"|more\s+than|greater\s+than|exceeding|exceeds|exceeded|over|above"
     rf"|less\s+than|fewer\s+than|under|below"
-    rf"|approximately|approx\.?|around|about|nearly|roughly|circa|ca\.?"
+    # "CA$5" is a currency, not "ca. $5".
+    rf"|approximately|approx\.?|around|about|nearly|roughly|circa|ca(?!\$)\.?"
     rf"|exactly|precisely"
     rf"|>=|\u2265|<=|\u2264|>|<|~|\u2248|="
     # A number may not start inside an identifier such as "B52" or "Q1".
@@ -410,6 +445,7 @@ class _RawCandidate:
     linked_old_span: Span | None = None
     correction_verb_span: Span | None = None
     prep: str | None = None
+    coord_head: Span | None = None  # first year of the "and" list this one belongs to
 
 
 @dataclass
@@ -486,7 +522,14 @@ def _parse_atom(raw: str) -> _ParsedAtom:
     words = m.group("words")
     scale_str = (m.group("scale") or "").strip().casefold()
     pct = bool(m.group("pct"))
-    currency = _CURRENCY_SYMBOL_MAP.get(cur_str) if cur_str else None
+    currency = None
+    if cur_str:
+        prefix = cur_str[:-1]
+        currency = (
+            _DOLLAR_PREFIX_MAP.get(prefix.upper(), prefix.lower())
+            if cur_str.endswith("$") and prefix
+            else _CURRENCY_SYMBOL_MAP[cur_str]
+        )
 
     if digits is not None:
         if "," in digits:
@@ -644,6 +687,31 @@ def _follows_change_verb(doc: Any, masked: str, start: int) -> bool:
     return any(t.idx == at and t.pos_ in ("VERB", "AUX") for t in doc)
 
 
+def _year_range_temporal(doc: Any, masked: str, m: re.Match[str]) -> str | None:
+    """The temporal value of a year range, or ``None`` when it is a quantity."""
+    low, high = (int(y) for y in m.group(*(
+        ("f1", "f2") if m.group("f1") else ("b1", "b2") if m.group("b1") else ("d1", "d2")
+    )))
+    # "from 2000 to 2100 people" counts people.
+    if low >= high or _unit_after_span(masked, m.end(), doc)[1] is not None:
+        return None
+    if m.group("b1"):
+        return f"between {low} and {high}"
+    if m.group("f1"):
+        # "headcount rose from 2019 to 2020" is a change; "rose 5% from ..." is dated.
+        before = masked[: m.start()].rstrip()
+        if before[-1:].isalpha() and _follows_change_verb(doc, masked, m.start()):
+            return None
+    elif not _YEAR_RANGE_LEAD_RE.search(masked, 0, m.start()):
+        # An undated "2019-2020" is a date only beside another number.
+        tokens = _tokens_for_span(doc, m.span())
+        sent = tokens[0].sent
+        rest = masked[sent.start_char : m.start()] + masked[m.end() : sent.end_char]
+        if not re.search(r"\d", rest):
+            return None
+    return f"from {low} to {high}"
+
+
 def _scan_candidates(
     doc: Any,
 ) -> tuple[list[_RawCandidate], list[tuple[Span, str, str]]]:
@@ -722,6 +790,15 @@ def _scan_candidates(
             temporals.append((m.span(group), value, "temporal"))
             claim(full)
 
+    # Year ranges date another assertion; they are not quantities.
+    for m in _YEAR_RANGE_RE.finditer(masked):
+        if _overlaps(m.span(), occupied):
+            continue
+        value = _year_range_temporal(doc, masked, m)
+        if value is not None:
+            temporals.append((m.span(), value, "temporal"))
+            claim(m.span())
+
     # 3. Ranges (between X and Y, from X to Y, X–Y / X-Y).
     for m in _BETWEEN_RANGE_RE.finditer(masked):
         full = _trim_span(masked, m.start(), m.end())
@@ -740,6 +817,18 @@ def _scan_candidates(
             # Let individual numbers be handled below (not as a range).
             continue
         q, kind, rule, cur, pct = _make_range_interval(m.group("lo"), m.group("hi"), "range_from_to")
+        candidates.append(_RawCandidate(full, kind, q, cur, pct, rule, full))
+        claim(full)
+
+    for m in _BARE_TO_RANGE_RE.finditer(masked):
+        full = _trim_span(masked, m.start(), m.end())
+        if _overlaps(full, occupied) or _TRANSITION_LEAD_RE.search(masked, 0, full[0]):
+            continue
+        lo, hi = _parse_atom(m.group("lo")), _parse_atom(m.group("hi"))
+        # "in 2020 to 35" is not a range, nor is "5% to $10 million".
+        if lo.is_year_like or (lo.percent and not hi.percent):
+            continue
+        q, kind, rule, cur, pct = _make_range_interval(m.group("lo"), m.group("hi"), "range_to")
         candidates.append(_RawCandidate(full, kind, q, cur, pct, rule, full))
         claim(full)
 
@@ -778,6 +867,35 @@ def _scan_candidates(
             )
         )
         claim(yr_span)
+        listed = _COORDINATED_YEARS_RE.match(masked, yr_span[1])
+        years = (
+            [y.span() for y in re.compile(_YEAR_NUM).finditer(masked, *listed.span())]
+            if listed
+            else []
+        )
+        # A year-like count carries its own unit or date ("and 2000 in 2021").
+        if years and not any(
+            _overlaps(y, occupied)
+            or _unit_after_span(masked, y[1], doc)[1] is not None
+            or _YEAR_PREP_RE.match(masked[y[1] :].lstrip())
+            for y in years
+        ):
+            for span in years:
+                year = _parse_atom(masked[span[0] : span[1]]).value
+                candidates.append(
+                    _RawCandidate(
+                        span=span,
+                        kind="year_prep",
+                        prep=prep,
+                        quantity=_year_interval(prep, year),
+                        currency=None,
+                        percent=False,
+                        rule_suffix="year_prep",
+                        value_span=span,
+                        coord_head=yr_span,
+                    )
+                )
+                claim(span)
         alternative = _ALTERNATIVE_YEAR_RE.match(masked, yr_span[1])
         if alternative is None:
             continue
@@ -1677,6 +1795,62 @@ def _resolve_coordination(drafts: list[_DraftFact], doc: Any) -> None:
                 cur.unit = prev.unit
 
 
+def _attach_participants(
+    drafts: list[_DraftFact],
+    clauses: tuple[Clause, ...],
+    other_spans: list[Span],
+) -> None:
+    """Qualify each bound fact by the other named participants of its clause.
+
+    An unidentifiable participant leaves the fact unbound.
+    """
+    by_id = {clause.id: clause for clause in clauses}
+    # Quantities ("HK$5 million"), dates and places are not participants.
+    taken = [d.span for d in drafts] + other_spans
+    for draft in drafts:
+        clause = by_id.get(draft.clause_id)
+        if clause is None or draft.subject is None or draft.relation is None:
+            continue
+        unit = (draft.unit or "").casefold()
+        for role in clause.roles:
+            if not (role.slot in ("recipient", "patient") or role.slot.startswith("prep:")):
+                continue
+            if role.key == draft.subject or _overlaps(role.span, taken):
+                continue
+            # spaCy can tag a unit symbol ("kg") as a proper noun.
+            if (
+                draft.span[0] <= role.span[0] <= draft.span[1] + 1
+                and role.key.casefold().rstrip(".") == unit
+            ):
+                continue
+            if role.kind == "pronoun" or role.ambiguity is not None:
+                draft.subject = None
+                draft.relation = None
+                draft.abstain_reason = "unidentified_participant"
+                break
+            if role.kind == "named" and not any(
+                q.kind == "participant" and q.value == role.key for q in draft.qualifiers
+            ):
+                draft.qualifiers.append(NumericQualifier("participant", role.key, role.span))
+
+
+def _participant_alias_copies(
+    facts: list[NumericFact], aliases: Mapping[str, AliasLink]
+) -> list[NumericFact]:
+    """One-hop copies naming each alias-linked participant by its other local name."""
+    copies = []
+    for fact in facts:
+        qualifiers = tuple(
+            replace(q, value=aliases[q.value].other)
+            if q.kind == "participant" and q.value in aliases
+            else q
+            for q in fact.qualifiers
+        )
+        if qualifiers != fact.qualifiers:
+            copies.append(replace(fact, qualifiers=qualifiers))
+    return copies
+
+
 # ---------------------------------------------------------------------------
 # Stage 4: Explicit same-passage corrections (HD-046 / HD-047)
 # ---------------------------------------------------------------------------
@@ -1834,8 +2008,14 @@ def _qual_key(qualifiers: list[NumericQualifier]) -> frozenset[tuple[str, str]]:
 # ---------------------------------------------------------------------------
 
 
-def extract_facts_from_parsed(parsed: ParsedText, config: V2Config) -> list[NumericFact]:
-    """Extract bound numeric facts from an already-parsed text."""
+def extract_facts_from_parsed(
+    parsed: ParsedText, config: V2Config, *, alias_participants: bool = True
+) -> list[NumericFact]:
+    """Extract bound numeric facts from an already-parsed text.
+
+    ``alias_participants`` adds passage-side copies for alias-linked participants;
+    pass ``False`` for a claim so it is not counted twice.
+    """
     if not isinstance(config, V2Config):
         raise ValueError("config must be a V2Config")
     if config.rule_versions["numeric_extraction"] != NUMERIC_EXTRACTION_VERSION:
@@ -1868,11 +2048,15 @@ def extract_facts_from_parsed(parsed: ParsedText, config: V2Config) -> list[Nume
         if cand.kind == "year_prep":
             has_other = clause is not None and clause.id in clauses_with_other_primary
             if not _is_primary_year(cand, clause, has_other, masked):
-                # Demote to temporal qualifier.
-                yr_text = masked[cand.value_span[0] : cand.value_span[1]]
-                temporals.append(
-                    (cand.value_span, _temporal_value(cand.prep, yr_text.casefold()), "temporal")
-                )
+                # Demote to temporal qualifier; an "and" list is one qualifier.
+                if cand.coord_head is None:
+                    end = max(
+                        [cand.value_span[1]]
+                        + [c.value_span[1] for c in candidates if c.coord_head == cand.value_span]
+                    )
+                    span = (cand.value_span[0], end)
+                    yr_text = " ".join(masked[span[0] : span[1]].split()).casefold()
+                    temporals.append((span, _temporal_value(cand.prep, yr_text), "temporal"))
                 continue
 
         # Malformed / reversed / vague non-numeric quantifier: retain unresolved candidate.
@@ -2076,6 +2260,9 @@ def extract_facts_from_parsed(parsed: ParsedText, config: V2Config) -> list[Nume
     for draft in drafts:
         if draft.clause_id in disjoined:
             _abstain_disjoined(draft)
+    _attach_participants(
+        drafts, clauses, [t[0] for t in temporals] + [loc[0] for loc in locations]
+    )
     _link_corrections(drafts, masked)
     # Added last so coordination and corrections can never bind them.
     drafts.extend(_unbound_temporal_draft(t_span) for t_span, _, _ in unattached)
@@ -2107,6 +2294,8 @@ def extract_facts_from_parsed(parsed: ParsedText, config: V2Config) -> list[Nume
                 rule_id=rule_id,
             )
         )
+    if alias_participants:
+        facts.extend(_participant_alias_copies(facts, passage_aliases(parsed)))
     facts.sort(key=lambda f: (f.span[0], f.span[1]))
     return facts
 
