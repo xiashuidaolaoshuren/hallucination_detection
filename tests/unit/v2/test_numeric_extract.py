@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -78,18 +79,7 @@ print(json.dumps(sorted(forbidden & set(sys.modules))))
 def test_unsupported_rule_version_raises_config_error(nlp) -> None:
     bad_versions = dict(CONFIG.rule_versions)
     bad_versions["numeric_extraction"] = "v999"
-    bad_config = CONFIG.__class__(
-        version=CONFIG.version,
-        entailment_threshold=CONFIG.entailment_threshold,
-        contradiction_threshold=CONFIG.contradiction_threshold,
-        grounding_threshold=CONFIG.grounding_threshold,
-        neutrality_ceiling=CONFIG.neutrality_ceiling,
-        entity_weight=CONFIG.entity_weight,
-        numeric_weight=CONFIG.numeric_weight,
-        lexical_weight=CONFIG.lexical_weight,
-        lexical_min_token_length=CONFIG.lexical_min_token_length,
-        rule_versions=bad_versions,
-    )
+    bad_config = replace(CONFIG, rule_versions=bad_versions)
     with pytest.raises(ConfigError, match="numeric_extraction"):
         extract_facts("Vale employed 20 people.", nlp, bad_config)
     parsed = parse_text("Vale employed 20 people.", nlp, CONFIG)
